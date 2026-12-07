@@ -1,4 +1,10 @@
-var pako = require("pako");
+var _pako = null;
+function getPako() {
+  if (!_pako) {
+    _pako = require("pako");
+  }
+  return _pako;
+}
 
 var PEBBLE_LEVELS = [0x00, 0x55, 0xaa, 0xff];
 var PALETTE = (function () {
@@ -170,7 +176,7 @@ function readPng(bytes) {
       pos += idatParts[i].length;
     }
   }
-  var raw = pako.inflate(idat);
+  var raw = getPako().inflate(idat);
   var channels = color === 6 ? 4 : color === 2 ? 3 : color === 4 ? 2 : 1;
   var bitsPerPixel = channels * bit;
   var bpp = Math.max(1, bitsPerPixel >> 3);
@@ -350,7 +356,7 @@ function writeIndexed(indices, w, h, transparent) {
   ihdr[8] = 8;
   ihdr[9] = 3;
   var pal = new Uint8Array(PALETTE);
-  var idat = pako.deflate(raw, { level: 6 });
+  var idat = getPako().deflate(raw, { level: 6 });
   return packPng(ihdr, pal, idat, transparent);
 }
 
@@ -439,7 +445,7 @@ function mapToPebble4BitPng(mapRgba, mapSize, nw, nh) {
   putU32(ihdr, 4, nh);
   ihdr[8] = 4;
   ihdr[9] = 3;
-  var idat = pako.deflate(raw, { level: 6 });
+  var idat = getPako().deflate(raw, { level: 6 });
   return packPng(ihdr, plte, idat, false);
 }
 

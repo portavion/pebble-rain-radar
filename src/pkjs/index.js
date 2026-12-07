@@ -1,25 +1,35 @@
-var Clay = require("@rebble/clay");
 var catalog = require("./catalog");
-var clayConfig = require("./config");
 var location = require("./location");
 var png = require("./png");
 var keys = require("message_keys");
 
-var clay = new Clay(clayConfig, null, { autoHandleEvents: false });
+// Lazy-load @rebble/clay (300 KB) only when the user actually opens Settings.
+var _clay = null;
+function getClay() {
+  if (!_clay) {
+    var Clay = require("@rebble/clay");
+    var clayConfig = require("./config");
+    _clay = new Clay(clayConfig, null, { autoHandleEvents: false });
+  }
+  return _clay;
+}
 
 var RADAR_PX = 200;
-var CHUNK = 3800;
+var CHUNK = 4000;
 var MAX_PREFETCH_CONCURRENCY = 4;
 var CATALOG_TTL_MS = 10 * 60 * 1000;
+var RADAR_CACHE_TTL_MS = 4 * 60 * 1000;
 var MAP_CACHE_KEY = "rainradar-map-v2";
 var GPS_CACHE_KEY = "rainradar-gps-v1";
+var RADAR_CACHE_KEY = "rainradar-slots-v1";
 var MAP_CACHE_LIMIT = 3;
-var RETRY_DELAYS = [120, 250, 500, 800, 1200, 1500];
+var RETRY_DELAYS = [80, 180, 400, 700, 1100, 1500];
 var LIBRE = "https://api.librewxr.net/public/weather-maps.json";
 var RAINVIEWER = "https://api.rainviewer.com/public/weather-maps.json";
 
 var state = {
   sessionId: 0,
+  readySent: false,
   view: { lat: location.DEFAULT_LAT, lon: location.DEFAULT_LON, zoom: catalog.VIEW_ZOOM },
   locMode: "gps",
   locReady: false,
@@ -29,12 +39,14 @@ var state = {
   libreDone: false,
   catalogAt: 0,
   catalogRetryTimer: null,
+  cachedOrigin: 0,
   mapPng: null,
   mapKey: null,
   mapSentKey: null,
   mapFetchingKey: null,
   slotCache: {},
   deliveredSlots: {},
+  slotMeta: {},
   fetchingSlots: {},
   inflight: 0,
   want: { cursor: catalog.NOW, gen: 1 },
@@ -175,6 +187,54 @@ function saveCachedGps(lat, lon) {
   } catch (e) {}
 }
 
+function loadCachedRadar(key) {
+  var st = getStorage();
+  if (!st || !st.getItem) {
+    return null;
+  }
+  try {
+    var obj = JSON.parse(st.getItem(RADAR_CACHE_KEY) || "null");
+    if (
+      !obj ||
+      obj.key !== key ||
+      !obj.origin ||
+      !obj.ts ||
+      Date.now() - obj.ts > RADAR_CACHE_TTL_MS ||
+      !obj.slots
+    ) {
+      return null;
+    }
+    return obj;
+  } catch (e) {
+    return null;
+  }
+}
+
+function saveCachedRadar(key, origin, slotMeta) {
+  var st = getStorage();
+  if (!st || !st.setItem || !origin) {
+    return;
+  }
+  try {
+    var out = {};
+    var k;
+    for (k in slotMeta) {
+      var s = slotMeta[k];
+      if (s && s.rle && s.rle.length <= 8000) {
+        out[k] = {
+          frameTime: s.frameTime,
+          rainPx: s.rainPx,
+          rle: s.rle.length ? u8ToB64(s.rle) : ""
+        };
+      }
+    }
+    st.setItem(
+      RADAR_CACHE_KEY,
+      JSON.stringify({ key: key, origin: origin, ts: Date.now(), slots: out })
+    );
+  } catch (e) {}
+}
+
 function bufOf(buf) {
   if (buf instanceof Uint8Array) {
     return buf;
@@ -240,9 +300,13 @@ function sendOneMessage(dict, isLive, done) {
       done(false);
       return;
     }
+    if (!state.readySent && dict[keys.JSReady] === undefined) {
+      dict[keys.JSReady] = 1;
+    }
     Pebble.sendAppMessage(
       dict,
       function () {
+        state.readySent = true;
         done(true);
       },
       function () {
@@ -826,14 +890,23 @@ function deliverSlot(cursor, sessionId, high, done) {
       if (done) done();
       return;
     }
+    var origin = activeOrigin();
     var meta = {
       sessionId: sessionId,
       cursor: cursor,
       gen: gen,
       frameTime: res.cand.frame.time,
       rainPx: res.encoded.rainPx,
-      origin: activeOrigin()
+      origin: origin
     };
+    state.slotMeta[cursor] = {
+      frameTime: res.cand.frame.time,
+      rainPx: res.encoded.rainPx,
+      rle: res.encoded.rle
+    };
+    if (origin) {
+      saveCachedRadar(coordKey(state.view.lat, state.view.lon), origin, state.slotMeta);
+    }
     queueBlob(res.encoded.rle, meta, {
       high: high || isWanted,
       isLive: function () {
@@ -924,12 +997,16 @@ function loadCatalogs(sessionId) {
     }
     if (hasAnyCatalog()) {
       state.catalogAt = Date.now();
+      var liveOrigin = activeOrigin();
+      // If we fast-booted from a localStorage radar snapshot and a newer scan is out,
+      // clear deliveredSlots so the fresh scan smoothly replaces the snapshot.
+      if (state.cachedOrigin && liveOrigin && liveOrigin !== state.cachedOrigin) {
+        state.cachedOrigin = 0;
+        state.deliveredSlots = {};
+        state.slotMeta = {};
+      }
       if (!announced) {
         announced = true;
-        sendHello(sessionId);
-      } else {
-        // Second catalog arrived: update origin/nowcast flag & fill missing slots only.
-        sendHello(sessionId);
       }
       maybeKickWork(sessionId);
       return;
@@ -1063,7 +1140,9 @@ function startSession(resetMap, runLocate, locateWaitMs) {
   var sid = state.sessionId;
   state.slotCache = {};
   state.deliveredSlots = {};
+  state.slotMeta = {};
   state.fetchingSlots = {};
+  state.cachedOrigin = 0;
   state.warmQ = [];
   state.warmActive = 0;
   state.txLo = [];
@@ -1101,50 +1180,117 @@ function startSession(resetMap, runLocate, locateWaitMs) {
   }
 }
 
-function sendReady() {
-  var ready = {};
-  ready[keys.JSReady] = 1;
-  ready[keys.SessionId] = state.sessionId || 1;
-  queueMessage(ready, { high: true });
+function sendReadyIfSilent(sid) {
+  setTimeout(function () {
+    if (sid !== state.sessionId || state.readySent || state.txBusy || state.txHi.length) {
+      return;
+    }
+    var ready = {};
+    ready[keys.JSReady] = 1;
+    ready[keys.SessionId] = sid;
+    queueMessage(ready, { high: true });
+  }, 80);
+}
+
+function pushCachedRadarSnapshot(sid) {
+  var key = coordKey(state.view.lat, state.view.lon);
+  var snap = loadCachedRadar(key);
+  if (!snap || !snap.slots) {
+    return;
+  }
+  state.cachedOrigin = snap.origin;
+  var cursor = state.want ? state.want.cursor : catalog.NOW;
+  var order = [cursor].concat(catalog.warmOrder(cursor));
+  var i;
+  for (i = 0; i < order.length; i++) {
+    var slot = order[i];
+    var entry = snap.slots[String(slot)];
+    if (!entry) {
+      continue;
+    }
+    var rle = entry.rle ? b64ToU8(entry.rle) : new Uint8Array(0);
+    if (!rle) {
+      continue;
+    }
+    state.slotMeta[slot] = {
+      frameTime: entry.frameTime,
+      rainPx: entry.rainPx || 0,
+      rle: rle
+    };
+    state.deliveredSlots[slot] = true;
+    queueBlob(
+      rle,
+      {
+        sessionId: sid,
+        cursor: slot,
+        gen: slot === cursor ? state.inflight || 1 : 0,
+        frameTime: entry.frameTime,
+        rainPx: entry.rainPx || 0,
+        origin: snap.origin
+      },
+      {
+        high: slot === cursor,
+        isLive: function () {
+          return sid === state.sessionId;
+        }
+      }
+    );
+  }
 }
 
 Pebble.addEventListener("ready", function () {
   var hadCachedGps = Boolean(loadCachedGps());
   applySaved();
   state.sessionId = 1;
-  sendReady();
-  // Kick off catalogs + GPS + cached map in parallel immediately on ready.
+  state.readySent = false;
   state.slotCache = {};
   state.deliveredSlots = {};
+  state.slotMeta = {};
   state.fetchingSlots = {};
+  state.cachedOrigin = 0;
   state.warmQ = [];
   state.warmActive = 0;
   var sid = state.sessionId;
+
+  // Start live catalog fetch IMMEDIATELY at t=0.
   loadCatalogs(sid);
-  state.locReady = false;
-  // If we already have a recent cached GPS fix, wait at most 400ms for an OS update
-  // before immediately streaming the cached basemap & radar (recentering if GPS moves >1km).
-  locate(sid, hadCachedGps ? 400 : 1200, function () {
-    if (sid !== state.sessionId) {
-      return;
-    }
+
+  // If fixed location OR cached GPS exists, stream cached basemap + recent radar
+  // at t=0ms with ZERO GPS wait, and verify GPS silently in the background.
+  var instantLoc = state.locMode === "fixed" || hadCachedGps;
+  if (instantLoc) {
     state.locReady = true;
-    maybeKickWork(sid);
-  });
+    sendMapIfNeeded(sid);
+    pushCachedRadarSnapshot(sid);
+    sendReadyIfSilent(sid);
+    if (state.locMode === "gps") {
+      locate(sid, 0, function () {});
+    }
+  } else {
+    state.locReady = false;
+    sendReadyIfSilent(sid);
+    locate(sid, 700, function () {
+      if (sid !== state.sessionId) {
+        return;
+      }
+      state.locReady = true;
+      maybeKickWork(sid);
+    });
+  }
 });
 
 Pebble.addEventListener("showConfiguration", function () {
-  Pebble.openURL(clay.generateUrl());
+  Pebble.openURL(getClay().generateUrl());
 });
 
 Pebble.addEventListener("webviewclosed", function (e) {
   if (!e || !e.response) {
     return;
   }
-  clay.getSettings(e.response, false);
+  getClay().getSettings(e.response, false);
   location.resolve(getStorage(), jsonGet, function () {
     applySaved();
-    startSession(true, true, 1200);
+    startSession(true, true, 700);
   });
 });
 

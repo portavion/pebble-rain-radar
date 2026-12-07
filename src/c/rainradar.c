@@ -9,7 +9,7 @@
 #define RADAR_PIXELS (RADAR_PX * RADAR_PX)
 #define FOOTER_PX 28
 #define MAX_BLOB_BYTES 36000
-#define INBOX_TARGET 4600
+#define INBOX_TARGET 4800
 #define OUTBOX_SIZE 256
 
 static const int16_t SLOT_OFFSETS[SLOT_COUNT] = {
@@ -85,6 +85,8 @@ static int s_outbox_retries;
 static AppTimer *s_outbox_timer;
 static int s_watchdog_retries;
 static AppTimer *s_watchdog_timer;
+static bool s_fast_comm;
+static AppTimer *s_sniff_timer;
 
 static void mark_ui_dirty(void) {
   if (s_rain_layer) {
@@ -102,6 +104,48 @@ static void cancel_timer(AppTimer **timer) {
   if (*timer) {
     app_timer_cancel(*timer);
     *timer = NULL;
+  }
+}
+
+static bool all_slots_settled(void) {
+  int i;
+  for (i = 0; i < SLOT_COUNT; i++) {
+    if (s_slots[i].state != SLOT_READY && s_slots[i].state != SLOT_GAP) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static void sniff_relax_cb(void *context) {
+  (void)context;
+  s_sniff_timer = NULL;
+  if (s_fast_comm) {
+    s_fast_comm = false;
+    app_comm_set_sniff_interval(SNIFF_INTERVAL_NORMAL);
+  }
+}
+
+static void set_fast_comm(bool fast) {
+  if (fast) {
+    if (!s_fast_comm) {
+      s_fast_comm = true;
+      app_comm_set_sniff_interval(SNIFF_INTERVAL_REDUCED);
+    }
+    cancel_timer(&s_sniff_timer);
+    s_sniff_timer = app_timer_register(10000, sniff_relax_cb, NULL);
+  } else {
+    cancel_timer(&s_sniff_timer);
+    if (s_fast_comm) {
+      s_fast_comm = false;
+      app_comm_set_sniff_interval(SNIFF_INTERVAL_NORMAL);
+    }
+  }
+}
+
+static void maybe_relax_comm(void) {
+  if (s_fast_comm && s_map_bitmap && all_slots_settled()) {
+    set_fast_comm(false);
   }
 }
 
@@ -266,6 +310,7 @@ static void send_request_now(void) {
 }
 
 static void request_current_slot(bool refresh) {
+  set_fast_comm(true);
   s_request_id++;
   s_global_err = ERR_NONE;
   s_pending_want = true;
@@ -384,6 +429,7 @@ static void apply_completed_map(void) {
   }
   s_map_bitmap = bmp;
   bitmap_layer_set_bitmap(s_map_layer, s_map_bitmap);
+  maybe_relax_comm();
   mark_ui_dirty();
 }
 
@@ -418,6 +464,7 @@ static void apply_completed_slot(int slot, time_t ft, uint32_t rain_px) {
     s_global_err = ERR_NONE;
     cancel_timer(&s_watchdog_timer);
   }
+  maybe_relax_comm();
   mark_ui_dirty();
 }
 
@@ -438,17 +485,20 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
     s_js_ready = true;
     s_global_err = ERR_NONE;
     s_watchdog_retries = 0;
-    if (s_slots[s_cursor].state != SLOT_READY) {
+    // Phone proactively streams basemap + NOW slot on boot; only bounce SlotWanted
+    // if the user already stepped away from NOW before JS came up.
+    if (s_cursor != NOW_INDEX && s_slots[s_cursor].state != SLOT_READY) {
       request_current_slot(false);
-    } else {
-      mark_ui_dirty();
+    } else if (s_slots[s_cursor].state != SLOT_READY) {
+      start_watchdog(6000);
     }
-    return;
+    mark_ui_dirty();
   }
 
   // Any valid message from phone JS proves JS is alive.
   if (!s_js_ready) {
     s_js_ready = true;
+    s_watchdog_retries = 0;
   }
 
   Tuple *reset_t = dict_find(iter, MESSAGE_KEY_Reset);
@@ -495,6 +545,7 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
           s_refreshing = false;
           cancel_timer(&s_watchdog_timer);
         }
+        maybe_relax_comm();
         mark_ui_dirty();
       }
     }
@@ -953,7 +1004,7 @@ static void window_load(Window *window) {
 
   if (s_bt_connected) {
     s_slots[s_cursor].state = SLOT_LOADING;
-    start_watchdog(2000);
+    start_watchdog(900);
   }
 }
 
@@ -962,6 +1013,7 @@ static void window_unload(Window *window) {
   connection_service_unsubscribe();
   cancel_timer(&s_outbox_timer);
   cancel_timer(&s_watchdog_timer);
+  set_fast_comm(false);
   drop_map();
   free_recv();
   clear_all_slots();
@@ -973,6 +1025,9 @@ static void window_unload(Window *window) {
 }
 
 static void init(void) {
+  // Shift BLE radio into reduced sniff interval (~20ms vs ~400ms) immediately on launch
+  // so the initial phone handshake, basemap, and radar transfer at full speed.
+  set_fast_comm(true);
   s_window = window_create();
   window_set_click_config_provider(s_window, click_config);
   window_set_window_handlers(s_window, (WindowHandlers){
@@ -990,6 +1045,7 @@ static void init(void) {
 }
 
 static void deinit(void) {
+  set_fast_comm(false);
   window_destroy(s_window);
 }
 
