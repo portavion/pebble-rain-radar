@@ -21,6 +21,22 @@ function warmSet(cursor) {
   return out;
 }
 
+// Closest slots to the active cursor first (+15m, -15m, +30m, -30m, ...)
+// so the user's next button press is almost always already cached.
+function warmOrder(cursor) {
+  var out = [];
+  var d;
+  for (d = 1; d < OFFSETS.length; d++) {
+    if (cursor + d < OFFSETS.length) {
+      out.push(cursor + d);
+    }
+    if (cursor - d >= 0) {
+      out.push(cursor - d);
+    }
+  }
+  return out;
+}
+
 function parseCatalog(json, lat, lon) {
   if (!json || !json.host || !json.radar) {
     throw new Error("catalog");
@@ -110,32 +126,68 @@ function pickFrame(catalog, cursor) {
   return nearestInPool(poolForCursor(catalog, cursor), target, catalog.origin);
 }
 
-function pickRadar(rvCatalog, libreCatalog, cursor) {
+function pickRadarCandidates(rvCatalog, libreCatalog, cursor) {
+  var list = [];
   if (cursor > NOW) {
-    var nowcast = libreCatalog ? pickFrame(libreCatalog, cursor) : null;
-    if (!nowcast) {
-      return null;
+    if (libreCatalog) {
+      var nowcast = pickFrame(libreCatalog, cursor);
+      if (nowcast) {
+        list.push({
+          cat: libreCatalog,
+          frame: nowcast,
+          zoom: sourceZoom(LIBRE_ZOOM_CAP),
+          source: "libre"
+        });
+      }
     }
-    return { cat: libreCatalog, frame: nowcast, zoom: sourceZoom(LIBRE_ZOOM_CAP) };
+    if (rvCatalog) {
+      var rvNowcast = pickFrame(rvCatalog, cursor);
+      if (rvNowcast) {
+        list.push({
+          cat: rvCatalog,
+          frame: rvNowcast,
+          zoom: sourceZoom(RV_ZOOM_CAP),
+          source: "rv"
+        });
+      }
+    }
+    return list;
   }
   if (rvCatalog) {
     var rv = pickFrame(rvCatalog, cursor);
     if (rv) {
-      return { cat: rvCatalog, frame: rv, zoom: sourceZoom(RV_ZOOM_CAP) };
+      list.push({
+        cat: rvCatalog,
+        frame: rv,
+        zoom: sourceZoom(RV_ZOOM_CAP),
+        source: "rv"
+      });
     }
   }
   if (libreCatalog) {
     var alt = pickFrame(libreCatalog, cursor);
     if (alt) {
-      return { cat: libreCatalog, frame: alt, zoom: sourceZoom(LIBRE_ZOOM_CAP) };
+      list.push({
+        cat: libreCatalog,
+        frame: alt,
+        zoom: sourceZoom(LIBRE_ZOOM_CAP),
+        source: "libre"
+      });
     }
   }
-  return null;
+  return list;
 }
 
-function tileUrl(catalog, frame, zoom, size) {
+function pickRadar(rvCatalog, libreCatalog, cursor) {
+  var list = pickRadarCandidates(rvCatalog, libreCatalog, cursor);
+  return list.length ? list[0] : null;
+}
+
+function tileUrl(catalog, frame, zoom, size, lat, lon) {
   var z = zoom == null ? VIEW_ZOOM : zoom;
   var sz = size == null ? TILE_SIZE : size;
+  var la = lat == null ? catalog.lat : lat;
+  var lo = lon == null ? catalog.lon : lon;
   return (
     catalog.host +
     frame.path +
@@ -144,9 +196,9 @@ function tileUrl(catalog, frame, zoom, size) {
     "/" +
     z +
     "/" +
-    catalog.lat.toFixed(4) +
+    la.toFixed(4) +
     "/" +
-    catalog.lon.toFixed(4) +
+    lo.toFixed(4) +
     "/2/1_0.png"
   );
 }
@@ -177,7 +229,9 @@ module.exports = {
   parseCatalog: parseCatalog,
   pickFrame: pickFrame,
   pickRadar: pickRadar,
+  pickRadarCandidates: pickRadarCandidates,
   warmSet: warmSet,
+  warmOrder: warmOrder,
   tileUrl: tileUrl,
   timelineSlots: timelineSlots
 };

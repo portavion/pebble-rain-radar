@@ -71,4 +71,22 @@ var warm = catalog.warmSet(4);
 if (warm.length !== 8 || warm[0] !== 0 || warm[3] !== 3 || warm[4] !== 5 || warm[7] !== 8) {
   throw new Error("warm");
 }
+var order = catalog.warmOrder(4);
+if (order.join(",") !== "5,3,6,2,7,1,8,0") {
+  throw new Error("warmOrder " + order.join(","));
+}
+var cands = catalog.pickRadarCandidates(pastOnly, cat, 4);
+if (cands.length !== 2 || cands[0].source !== "rv" || cands[1].source !== "libre") {
+  throw new Error("candidates past");
+}
+var futureCands = catalog.pickRadarCandidates(pastOnly, cat, 5);
+if (futureCands.length !== 1 || futureCands[0].source !== "libre") {
+  throw new Error("candidates future");
+}
+if (
+  catalog.tileUrl(cat, catalog.pickFrame(cat, 4), 9, 256, 48.8566, 2.3522) !==
+  "https://api.librewxr.net/v2/radar/1788942000/256/9/48.8566/2.3522/2/1_0.png"
+) {
+  throw new Error("tileUrl coord override");
+}
 console.log("ok");

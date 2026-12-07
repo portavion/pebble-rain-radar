@@ -26,6 +26,22 @@
       "location",
       "configurable"
     ],
+    "usesPermissions": [
+      "Location",
+      {
+        "name": "Internet",
+        "parameters": {
+          "domains": [
+            "rainviewer.com",
+            "librewxr.net",
+            "arcgisonline.com",
+            "openstreetmap.org",
+            "openstreetmap.de",
+            "openstreetmap.fr"
+          ]
+        }
+      }
+    ],
     "watchapp": {
       "watchface": false
     },
@@ -43,7 +59,11 @@
       "Status",
       "Origin",
       "HasNowcast",
-      "IsMap"
+      "IsMap",
+      "RainPx",
+      "SessionId",
+      "Refresh",
+      "Reset"
     ],
     "resources": {
       "media": []

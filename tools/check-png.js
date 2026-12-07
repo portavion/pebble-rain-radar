@@ -72,4 +72,65 @@ if (cropped[0] !== 0x89 || cropped[25] !== 3) {
 if (cropped.length < 100 || cropped.length > 40000) {
   throw new Error("composeFrame " + cropped.length);
 }
-console.log("ok", out.length, "rain", painted, "overlay", rain.length, "crop", cropped.length);
+
+// 4-bit 16-color basemap PNG encode + 4-bit readPng round-trip
+var map4 = png.mapToPebble4BitPng(png.solidRgba(200, 255, 255, 255), 200, 200, 200);
+if (map4[0] !== 0x89 || map4[24] !== 4 || map4[25] !== 3) {
+  throw new Error("map4 ihdr " + map4[24] + "/" + map4[25]);
+}
+var dec4 = png.readPng(map4);
+if (dec4.width !== 200 || dec4.height !== 200 || dec4.rgba[0] !== 255 || dec4.rgba[3] !== 255) {
+  throw new Error("dec4 roundtrip");
+}
+
+// tRNS alpha handling on palettized PNG (writeIndexed with transparent=true puts tRNS=[0])
+var trnsPng = png.rgbaToPebblePng(png.solidRgba(8, 0, 0, 0), 8, 8, 8, 8, true);
+var decTrns = png.readPng(trnsPng);
+if (decTrns.rgba[3] !== 0) {
+  throw new Error("tRNS alpha ignored: " + decTrns.rgba[3]);
+}
+
+// RLE dry frame encodes to 0 bytes
+var dryGrid = new Uint8Array(200 * 200);
+var dryRle = png.encodeRainRle(dryGrid);
+if (dryRle.length !== 0) {
+  throw new Error("dry RLE not empty: " + dryRle.length);
+}
+
+// RLE lossless round-trip with long skips (>4096), short runs, and long runs (>255)
+var mixGrid = new Uint8Array(200 * 200);
+mixGrid[0] = 1;
+for (i = 5000; i < 5310; i++) {
+  mixGrid[i] = 4;
+}
+for (i = 39990; i < 39997; i++) {
+  mixGrid[i] = 6;
+}
+var mixRle = png.encodeRainRle(mixGrid);
+var mixDec = png.decodeRainRle(mixRle, mixGrid.length);
+for (i = 0; i < mixGrid.length; i++) {
+  if (mixDec[i] !== mixGrid[i]) {
+    throw new Error("RLE mismatch at " + i + ": " + mixDec[i] + " vs " + mixGrid[i]);
+  }
+}
+
+// Direct radar -> RLE on ukz5 fixture
+var fixRle = png.radarToRainRle(radar, 200, 200, 9, 9, 200);
+if (fixRle.rainPx < 100 || fixRle.rle.length === 0 || fixRle.rle.length > 3800) {
+  throw new Error("fixture RLE " + fixRle.rainPx + "/" + fixRle.rle.length);
+}
+
+console.log(
+  "ok",
+  out.length,
+  "rain",
+  painted,
+  "overlay",
+  rain.length,
+  "crop",
+  cropped.length,
+  "map4",
+  map4.length,
+  "rle",
+  fixRle.rle.length
+);

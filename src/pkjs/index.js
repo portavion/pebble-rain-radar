@@ -7,37 +7,394 @@ var keys = require("message_keys");
 
 var clay = new Clay(clayConfig, null, { autoHandleEvents: false });
 
-var CHUNK = 4000;
+var RADAR_PX = 200;
+var CHUNK = 3800;
+var MAX_PREFETCH_CONCURRENCY = 4;
+var CATALOG_TTL_MS = 10 * 60 * 1000;
+var MAP_CACHE_KEY = "rainradar-map-v2";
+var GPS_CACHE_KEY = "rainradar-gps-v1";
+var MAP_CACHE_LIMIT = 3;
+var RETRY_DELAYS = [120, 250, 500, 800, 1200, 1500];
 var LIBRE = "https://api.librewxr.net/public/weather-maps.json";
 var RAINVIEWER = "https://api.rainviewer.com/public/weather-maps.json";
 
 var state = {
+  sessionId: 0,
   view: { lat: location.DEFAULT_LAT, lon: location.DEFAULT_LON, zoom: catalog.VIEW_ZOOM },
   locMode: "gps",
-  catalog: null,
-  cache: {},
-  inflight: 0,
-  want: null,
-  mapRgba: null,
-  mapView: null,
-  mapWait: null,
+  locReady: false,
   rvCatalog: null,
   libreCatalog: null,
-  sendQ: [],
-  sendBusy: false,
+  rvDone: false,
+  libreDone: false,
+  catalogAt: 0,
+  catalogRetryTimer: null,
+  mapPng: null,
+  mapKey: null,
+  mapSentKey: null,
+  mapFetchingKey: null,
+  slotCache: {},
+  deliveredSlots: {},
+  fetchingSlots: {},
+  inflight: 0,
+  want: { cursor: catalog.NOW, gen: 1 },
+  txHi: [],
+  txLo: [],
+  txBusy: false,
   warmQ: [],
-  warming: false
+  warmActive: 0
 };
 
-function send(dict, ok, fail) {
-  Pebble.sendAppMessage(dict, ok || function () {}, fail || function () {});
+// Pure-JS base64 for localStorage portability across all PebbleKit JS runtimes.
+var B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+function u8ToB64(u8) {
+  var out = [];
+  var i;
+  for (i = 0; i < u8.length; i += 3) {
+    var a = u8[i];
+    var b = i + 1 < u8.length ? u8[i + 1] : 0;
+    var c = i + 2 < u8.length ? u8[i + 2] : 0;
+    var n = (a << 16) | (b << 8) | c;
+    out.push(
+      B64[(n >> 18) & 63],
+      B64[(n >> 12) & 63],
+      i + 1 < u8.length ? B64[(n >> 6) & 63] : "=",
+      i + 2 < u8.length ? B64[n & 63] : "="
+    );
+  }
+  return out.join("");
+}
+
+function b64ToU8(str) {
+  var clean = String(str || "").replace(/[^A-Za-z0-9+/=]/g, "");
+  var len = clean.length;
+  if (!len || len % 4 !== 0) {
+    return null;
+  }
+  var pad = clean.charAt(len - 1) === "=" ? (clean.charAt(len - 2) === "=" ? 2 : 1) : 0;
+  var out = new Uint8Array((len / 4) * 3 - pad);
+  var p = 0;
+  var i;
+  for (i = 0; i < len; i += 4) {
+    var a = B64.indexOf(clean.charAt(i));
+    var b = B64.indexOf(clean.charAt(i + 1));
+    var c = clean.charAt(i + 2) === "=" ? 0 : B64.indexOf(clean.charAt(i + 2));
+    var d = clean.charAt(i + 3) === "=" ? 0 : B64.indexOf(clean.charAt(i + 3));
+    if (a < 0 || b < 0 || c < 0 || d < 0) {
+      return null;
+    }
+    var n = (a << 18) | (b << 12) | (c << 6) | d;
+    if (p < out.length) out[p++] = (n >> 16) & 255;
+    if (p < out.length) out[p++] = (n >> 8) & 255;
+    if (p < out.length) out[p++] = n & 255;
+  }
+  return out;
+}
+
+function getStorage() {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function coordKey(lat, lon) {
+  return lat.toFixed(3) + ":" + lon.toFixed(3) + ":z" + catalog.VIEW_ZOOM + ":" + RADAR_PX;
+}
+
+function loadCachedMap(key) {
+  var st = getStorage();
+  if (!st || !st.getItem) {
+    return null;
+  }
+  try {
+    var list = JSON.parse(st.getItem(MAP_CACHE_KEY) || "[]");
+    var i;
+    for (i = 0; i < list.length; i++) {
+      if (list[i] && list[i].key === key && list[i].b64) {
+        var bytes = b64ToU8(list[i].b64);
+        if (bytes && bytes.length > 64 && bytes[0] === 0x89 && bytes[1] === 0x50) {
+          return bytes;
+        }
+      }
+    }
+  } catch (e) {}
+  return null;
+}
+
+function saveCachedMap(key, bytes) {
+  var st = getStorage();
+  if (!st || !st.setItem || !bytes || bytes.length > 35000) {
+    return;
+  }
+  try {
+    var list = JSON.parse(st.getItem(MAP_CACHE_KEY) || "[]");
+    if (!Array.isArray(list)) {
+      list = [];
+    }
+    var next = [{ key: key, b64: u8ToB64(bytes) }];
+    var i;
+    for (i = 0; i < list.length && next.length < MAP_CACHE_LIMIT; i++) {
+      if (list[i] && list[i].key !== key) {
+        next.push(list[i]);
+      }
+    }
+    st.setItem(MAP_CACHE_KEY, JSON.stringify(next));
+  } catch (e) {}
+}
+
+function loadCachedGps() {
+  var st = getStorage();
+  if (!st || !st.getItem) {
+    return null;
+  }
+  try {
+    var obj = JSON.parse(st.getItem(GPS_CACHE_KEY) || "null");
+    if (
+      obj &&
+      isFinite(obj.lat) &&
+      isFinite(obj.lon) &&
+      obj.ts &&
+      Date.now() - obj.ts < 24 * 60 * 60 * 1000
+    ) {
+      return obj;
+    }
+  } catch (e) {}
+  return null;
+}
+
+function saveCachedGps(lat, lon) {
+  var st = getStorage();
+  if (!st || !st.setItem) {
+    return;
+  }
+  try {
+    st.setItem(GPS_CACHE_KEY, JSON.stringify({ lat: lat, lon: lon, ts: Date.now() }));
+  } catch (e) {}
+}
+
+function bufOf(buf) {
+  if (buf instanceof Uint8Array) {
+    return buf;
+  }
+  return new Uint8Array(buf);
+}
+
+function toArray(u8, start, end) {
+  var a = new Array(end - start);
+  var i;
+  for (i = start; i < end; i++) {
+    a[i - start] = u8[i];
+  }
+  return a;
+}
+
+// Serialized, retrying AppMessage transport queue.
+// Pebble BLE only permits one in-flight AppMessage at a time.
+function pumpTx() {
+  if (state.txBusy) {
+    return;
+  }
+  var job = state.txHi.length ? state.txHi.shift() : state.txLo.shift();
+  if (!job) {
+    return;
+  }
+  if (job.isLive && !job.isLive()) {
+    if (job.done) {
+      job.done(false);
+    }
+    pumpTx();
+    return;
+  }
+  state.txBusy = true;
+  job.run(function (ok) {
+    state.txBusy = false;
+    if (job.done) {
+      job.done(ok);
+    }
+    pumpTx();
+  });
+}
+
+function enqueueTx(run, opts) {
+  opts = opts || {};
+  var job = {
+    run: run,
+    isLive: opts.isLive || null,
+    done: opts.done || null
+  };
+  if (opts.high) {
+    state.txHi.push(job);
+  } else {
+    state.txLo.push(job);
+  }
+  pumpTx();
+}
+
+function sendOneMessage(dict, isLive, done) {
+  var attempt = 0;
+  function trySend() {
+    if (isLive && !isLive()) {
+      done(false);
+      return;
+    }
+    Pebble.sendAppMessage(
+      dict,
+      function () {
+        done(true);
+      },
+      function () {
+        if (attempt >= RETRY_DELAYS.length || (isLive && !isLive())) {
+          done(false);
+          return;
+        }
+        var wait = RETRY_DELAYS[attempt++];
+        setTimeout(trySend, wait);
+      }
+    );
+  }
+  trySend();
+}
+
+function queueMessage(dict, opts) {
+  opts = opts || {};
+  enqueueTx(
+    function (done) {
+      sendOneMessage(dict, opts.isLive, done);
+    },
+    opts
+  );
+}
+
+function activeOrigin() {
+  if (state.rvCatalog) {
+    return state.rvCatalog.origin;
+  }
+  if (state.libreCatalog) {
+    return state.libreCatalog.origin;
+  }
+  return 0;
+}
+
+function hasAnyNowcast() {
+  var s;
+  for (s = catalog.NOW + 1; s < catalog.OFFSETS.length; s++) {
+    if (catalog.pickRadar(state.rvCatalog, state.libreCatalog, s)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+function queueBlob(bytes, meta, opts) {
+  opts = opts || {};
+  var total = bytes ? bytes.length : 0;
+  enqueueTx(
+    function (done) {
+      var isLive = opts.isLive;
+      if (isLive && !isLive()) {
+        done(false);
+        return;
+      }
+      // Fast path 1: 0-byte dry frame -> single compact AppMessage.
+      if (total === 0) {
+        var dry = {};
+        dry[keys.SessionId] = meta.sessionId;
+        dry[keys.RequestId] = meta.gen;
+        dry[keys.Slot] = meta.cursor;
+        dry[keys.FrameTime] = meta.frameTime;
+        dry[keys.RainPx] = 0;
+        dry[keys.DataLength] = 0;
+        dry[keys.Complete] = 1;
+        if (meta.origin) {
+          dry[keys.Origin] = meta.origin;
+        }
+        sendOneMessage(dry, isLive, done);
+        return;
+      }
+      // Fast path 2: fits in one chunk -> DataLength + DataChunk + Complete in ONE message!
+      if (total <= CHUNK) {
+        var single = {};
+        single[keys.SessionId] = meta.sessionId;
+        single[keys.RequestId] = meta.gen;
+        single[keys.DataLength] = total;
+        single[keys.Index] = 0;
+        single[keys.ChunkSize] = total;
+        single[keys.DataChunk] = toArray(bytes, 0, total);
+        single[keys.Complete] = 1;
+        if (meta.isMap) {
+          single[keys.IsMap] = 1;
+        } else {
+          single[keys.Slot] = meta.cursor;
+          single[keys.FrameTime] = meta.frameTime;
+          single[keys.RainPx] = meta.rainPx || 0;
+          if (meta.origin) {
+            single[keys.Origin] = meta.origin;
+          }
+        }
+        sendOneMessage(single, isLive, done);
+        return;
+      }
+      // Multi-chunk transfer: combine DataLength with chunk 0, and Complete with final chunk.
+      var offset = 0;
+      function sendNextChunk() {
+        if (isLive && !isLive()) {
+          done(false);
+          return;
+        }
+        var take = Math.min(CHUNK, total - offset);
+        var isFirst = offset === 0;
+        var isLast = offset + take >= total;
+        var msg = {};
+        msg[keys.SessionId] = meta.sessionId;
+        msg[keys.RequestId] = meta.gen;
+        msg[keys.Index] = offset;
+        msg[keys.ChunkSize] = take;
+        msg[keys.DataChunk] = toArray(bytes, offset, offset + take);
+        if (meta.isMap) {
+          msg[keys.IsMap] = 1;
+        } else {
+          msg[keys.Slot] = meta.cursor;
+        }
+        if (isFirst) {
+          msg[keys.DataLength] = total;
+          if (!meta.isMap && meta.origin) {
+            msg[keys.Origin] = meta.origin;
+          }
+        }
+        if (isLast) {
+          msg[keys.Complete] = 1;
+          if (!meta.isMap) {
+            msg[keys.FrameTime] = meta.frameTime;
+            msg[keys.RainPx] = meta.rainPx || 0;
+          }
+        }
+        sendOneMessage(msg, isLive, function (ok) {
+          if (!ok) {
+            done(false);
+            return;
+          }
+          offset += take;
+          if (isLast) {
+            done(true);
+          } else {
+            sendNextChunk();
+          }
+        });
+      }
+      sendNextChunk();
+    },
+    opts
+  );
 }
 
 function xhr(url, type, done, osm) {
   var req = new XMLHttpRequest();
   req.open("GET", url, true);
   req.responseType = type;
-  req.timeout = osm ? 8000 : 15000;
+  req.timeout = osm ? 6000 : 10000;
   if (osm) {
     try {
       req.setRequestHeader("Accept", "image/png,image/*,*/*;q=0.8");
@@ -50,176 +407,94 @@ function xhr(url, type, done, osm) {
       "Rainradar/1.0 (https://github.com/Portavion/pebble-rain-radar)"
     );
   } catch (e) {}
+  var finished = false;
+  function finish(err, res) {
+    if (finished) {
+      return;
+    }
+    finished = true;
+    done(err, res);
+  }
   req.onload = function () {
     if (req.status >= 200 && req.status < 300) {
-      done(null, req.response);
+      finish(null, req.response);
     } else {
-      done(new Error("http " + req.status));
+      var err = new Error("http " + req.status);
+      err.status = req.status;
+      finish(err);
     }
   };
   req.onerror = function () {
-    done(new Error("net"));
+    finish(new Error("net"));
   };
   req.ontimeout = function () {
-    done(new Error("timeout"));
+    finish(new Error("timeout"));
   };
-  req.send();
+  try {
+    req.send();
+  } catch (e) {
+    finish(e);
+  }
 }
 
-function jsonGet(url, done) {
-  xhr(url, "text", function (err, text) {
-    if (err) {
-      done(err);
-      return;
-    }
-    try {
-      done(null, JSON.parse(text));
-    } catch (e) {
-      done(e);
-    }
-  });
+function shouldRetryHttp(err) {
+  if (!err) {
+    return false;
+  }
+  if (!err.status) {
+    return true;
+  }
+  return err.status === 408 || err.status === 429 || err.status >= 500;
 }
 
-function loadCatalog(done) {
-  var settled = false;
-  function use(json) {
-    if (settled || !json) {
+function xhrRetry(url, type, done, opts) {
+  opts = opts || {};
+  var retries = opts.retries == null ? 2 : opts.retries;
+  var attempt = 0;
+  function go() {
+    if (opts.isLive && !opts.isLive()) {
+      done(new Error("cancelled"));
       return;
     }
-    try {
-      var cat = catalog.parseCatalog(json, state.view.lat, state.view.lon);
-      settled = true;
-      done(null, cat);
-    } catch (e) {}
+    xhr(
+      url,
+      type,
+      function (err, res) {
+        if (!err) {
+          done(null, res);
+          return;
+        }
+        if (attempt < retries && shouldRetryHttp(err) && (!opts.isLive || opts.isLive())) {
+          var delay = attempt === 0 ? 350 : 900;
+          attempt++;
+          setTimeout(go, delay);
+          return;
+        }
+        done(err);
+      },
+      opts.osm
+    );
   }
-  jsonGet(RAINVIEWER, function (err, json) {
-    if (err) {
-      return;
-    }
-    try {
-      state.rvCatalog = catalog.parseCatalog(json, state.view.lat, state.view.lon);
-    } catch (e) {}
-    use(json);
-  });
-  jsonGet(LIBRE, function (err, json) {
-    if (err) {
-      return;
-    }
-    try {
-      state.libreCatalog = catalog.parseCatalog(json, state.view.lat, state.view.lon);
-    } catch (e) {}
-    if (!settled) {
-      use(json);
-    } else if (state.catalog && state.want) {
-      prefetch(state.want.cursor);
-    }
-  });
-  setTimeout(function () {
-    if (!settled) {
-      settled = true;
-      done(new Error("catalog"));
-    }
-  }, 10000);
+  go();
 }
 
-function toArray(u8) {
-  var a = [];
-  var i;
-  for (i = 0; i < u8.length; i++) {
-    a.push(u8[i]);
-  }
-  return a;
-}
-
-function sendChunks(bytes, meta, gen, done) {
-  var arr = toArray(bytes);
-  var index = 0;
-  function finish() {
-    if (done) {
-      done();
-    }
-  }
-  function live() {
-    return gen === 0 || gen === state.inflight;
-  }
-  function next() {
-    if (!live()) {
-      finish();
-      return;
-    }
-    if (index >= arr.length) {
-      var complete = {};
-      complete[keys.Complete] = 1;
-      complete[keys.RequestId] = gen;
-      complete[keys.Slot] = meta.cursor;
-      complete[keys.FrameTime] = meta.frameTime;
-      send(complete, finish, finish);
-      return;
-    }
-    var take = Math.min(CHUNK, arr.length - index);
-    var dict = {};
-    dict[keys.DataChunk] = arr.slice(index, index + take);
-    dict[keys.ChunkSize] = take;
-    dict[keys.Index] = index;
-    dict[keys.RequestId] = gen;
-    dict[keys.Slot] = meta.cursor;
-    send(dict, function () {
-      index += take;
-      next();
-    }, function () {
-      if (live()) {
-        setTimeout(next, 400);
-      } else {
-        finish();
+function jsonGet(url, done, opts) {
+  xhrRetry(
+    url,
+    "text",
+    function (err, text) {
+      if (err) {
+        done(err);
+        return;
       }
-    });
-  }
-  var start = {};
-  start[keys.DataLength] = arr.length;
-  start[keys.RequestId] = gen;
-  start[keys.Slot] = meta.cursor;
-  start[keys.FrameTime] = meta.frameTime;
-  if (state.catalog) {
-    start[keys.Origin] = (state.rvCatalog || state.catalog).origin;
-  }
-  send(start, next, function () {
-    if (live()) {
-      setTimeout(function () {
-        sendChunks(bytes, meta, gen, done);
-      }, 400);
-    } else {
-      finish();
-    }
-  });
-}
-
-function pumpSend() {
-  if (state.sendBusy) {
-    return;
-  }
-  var job = state.sendQ.shift();
-  if (!job) {
-    return;
-  }
-  if (job.gen !== 0 && job.gen !== state.inflight) {
-    pumpSend();
-    return;
-  }
-  state.sendBusy = true;
-  sendChunks(job.bytes, job.meta, job.gen, function () {
-    state.sendBusy = false;
-    pumpSend();
-  });
-}
-
-function enqueueSend(bytes, meta, gen) {
-  var job = { bytes: bytes, meta: meta, gen: gen };
-  if (gen !== 0 && gen === state.inflight) {
-    state.sendQ.unshift(job);
-  } else {
-    state.sendQ.push(job);
-  }
-  pumpSend();
+      try {
+        done(null, JSON.parse(text));
+      } catch (e) {
+        done(e);
+      }
+    },
+    opts
+  );
 }
 
 function mapTileUrl(host, t) {
@@ -232,7 +507,7 @@ function mapTileUrl(host, t) {
   return "https://tile.openstreetmap.org/" + t.z + "/" + t.x + "/" + t.y + ".png";
 }
 
-// ponytail: Esri legacy World_Street_Map export, no key. Official API if they shut this off.
+// Esri World_Street_Map export at native 200x200 watch resolution.
 function esriStreetUrl(view) {
   var n = 256 * (1 << view.z);
   var R = 20037508.342789244;
@@ -257,291 +532,605 @@ function esriStreetUrl(view) {
   );
 }
 
-function washMap(rgba, view, done) {
-  png.styleMap(rgba);
-  done(null, rgba, view);
-}
-
-function fetchOsmMap(view, done) {
+function fetchOsmMap(view, isLive, done) {
   var assembled = png.solidRgba(view.size, 0xaa, 0xaa, 0xaa);
   var hosts = ["de", "fr", "osm"];
   var remaining = view.tiles.length;
+  var succeeded = 0;
   var i;
+  if (!remaining) {
+    done(new Error("map"));
+    return;
+  }
   function tileDone() {
     remaining--;
     if (remaining > 0) {
       return;
     }
-    washMap(assembled, view, done);
+    if (succeeded === 0) {
+      done(new Error("osm"));
+      return;
+    }
+    png.styleMap(assembled);
+    done(null, png.mapToPebble4BitPng(assembled, view.size, RADAR_PX, RADAR_PX));
   }
   function fetchTile(tile) {
     var hi = 0;
     function got(err, buf) {
-      if (err && hi + 1 < hosts.length) {
-        hi++;
-        xhr(mapTileUrl(hosts[hi], tile), "arraybuffer", got, true);
+      if (isLive && !isLive()) {
+        tileDone();
         return;
       }
-      if (!err) {
+      if (err && hi + 1 < hosts.length) {
+        hi++;
+        xhrRetry(mapTileUrl(hosts[hi], tile), "arraybuffer", got, {
+          osm: true,
+          retries: 0,
+          isLive: isLive
+        });
+        return;
+      }
+      if (!err && buf) {
         try {
           var decoded = png.readPng(bufOf(buf));
           png.blitTile(assembled, view, tile, decoded.rgba, decoded.width);
+          succeeded++;
         } catch (e) {}
       }
       tileDone();
     }
-    xhr(mapTileUrl(hosts[0], tile), "arraybuffer", got, true);
+    xhrRetry(mapTileUrl(hosts[0], tile), "arraybuffer", got, {
+      osm: true,
+      retries: 0,
+      isLive: isLive
+    });
   }
   for (i = 0; i < view.tiles.length; i++) {
     fetchTile(view.tiles[i]);
   }
 }
 
-function fetchMap(done) {
-  var view = png.mapView(state.view.lat, state.view.lon, state.view.zoom, 256);
-  if (!view.tiles.length) {
-    done(new Error("map"));
+function sendMapIfNeeded(sessionId) {
+  var key = coordKey(state.view.lat, state.view.lon);
+  if (state.mapSentKey === key && state.mapPng) {
     return;
   }
-  xhr(esriStreetUrl(view), "arraybuffer", function (err, buf) {
-    if (!err) {
-      try {
-        var decoded = png.readPng(bufOf(buf));
-        if (decoded.width === view.size && decoded.height === view.size) {
-          washMap(decoded.rgba, view, done);
+  function deliver(mapBytes) {
+    if (sessionId !== state.sessionId) {
+      return;
+    }
+    state.mapPng = mapBytes;
+    state.mapKey = key;
+    if (state.mapSentKey === key) {
+      return;
+    }
+    state.mapSentKey = key;
+    queueBlob(
+      mapBytes,
+      { sessionId: sessionId, gen: 0, isMap: true },
+      {
+        high: true,
+        isLive: function () {
+          return sessionId === state.sessionId;
+        },
+        done: function (ok) {
+          if (!ok && state.mapSentKey === key) {
+            state.mapSentKey = null;
+          }
+        }
+      }
+    );
+  }
+  if (state.mapKey === key && state.mapPng) {
+    deliver(state.mapPng);
+    return;
+  }
+  var cached = loadCachedMap(key);
+  if (cached) {
+    deliver(cached);
+    return;
+  }
+  if (state.mapFetchingKey === key) {
+    return;
+  }
+  state.mapFetchingKey = key;
+  var isLive = function () {
+    return sessionId === state.sessionId;
+  };
+  var view = png.mapView(state.view.lat, state.view.lon, state.view.zoom, RADAR_PX);
+  xhrRetry(
+    esriStreetUrl(view),
+    "arraybuffer",
+    function (err, buf) {
+      if (!isLive()) {
+        if (state.mapFetchingKey === key) {
+          state.mapFetchingKey = null;
+        }
+        return;
+      }
+      if (!err && buf) {
+        try {
+          var decoded = png.readPng(bufOf(buf));
+          if (decoded.width === view.size && decoded.height === view.size) {
+            png.styleMap(decoded.rgba);
+            var out = png.mapToPebble4BitPng(decoded.rgba, view.size, RADAR_PX, RADAR_PX);
+            state.mapFetchingKey = null;
+            saveCachedMap(key, out);
+            deliver(out);
+            return;
+          }
+        } catch (e) {}
+      }
+      fetchOsmMap(view, isLive, function (osmErr, osmBytes) {
+        if (state.mapFetchingKey === key) {
+          state.mapFetchingKey = null;
+        }
+        if (!isLive() || osmErr || !osmBytes) {
           return;
         }
-      } catch (e) {}
-    }
-    fetchOsmMap(view, done);
-  });
-}
-
-function ensureMap(done) {
-  if (state.mapRgba) {
-    done();
-    return;
-  }
-  if (state.mapWait) {
-    state.mapWait.push(done);
-    return;
-  }
-  state.mapWait = [done];
-  fetchMap(function (err, rgba, view) {
-    if (rgba) {
-      state.mapRgba = rgba;
-      state.mapView = view;
-    }
-    var cbs = state.mapWait;
-    state.mapWait = null;
-    var i;
-    for (i = 0; i < cbs.length; i++) {
-      cbs[i]();
-    }
-  });
-}
-
-function paint(radarBuf, tileZoom) {
-  var radar = png.readPng(bufOf(radarBuf));
-  if (!state.mapRgba) {
-    throw new Error("map");
-  }
-  var mapSize = Math.round(Math.sqrt(state.mapRgba.length / 4));
-  return png.composeFrame(
-    state.mapRgba,
-    mapSize,
-    radar,
-    200,
-    200,
-    state.mapView,
-    tileZoom,
-    state.view.zoom
+        saveCachedMap(key, osmBytes);
+        deliver(osmBytes);
+      });
+    },
+    { retries: 1, isLive: isLive }
   );
 }
 
-function sendGap(cursor) {
-  var gap = {};
-  gap[keys.Status] = 3;
-  gap[keys.RequestId] = state.want && state.want.cursor === cursor ? state.inflight : 0;
-  gap[keys.Slot] = cursor;
-  send(gap);
-}
-
-function fetchRadar(picked, done) {
-  xhr(catalog.tileUrl(picked.cat, picked.frame, picked.zoom), "arraybuffer", function (err, buf) {
-    done(err ? new Error("gap") : null, buf);
+function sendHello(sessionId) {
+  var origin = activeOrigin();
+  if (!origin) {
+    return;
+  }
+  var hello = {};
+  hello[keys.SessionId] = sessionId;
+  hello[keys.Status] = 0;
+  hello[keys.Origin] = origin;
+  hello[keys.HasNowcast] = hasAnyNowcast();
+  queueMessage(hello, {
+    high: true,
+    isLive: function () {
+      return sessionId === state.sessionId;
+    }
   });
 }
 
-function cacheKeyName(frame) {
-  return frame.time + ":" + state.view.lat.toFixed(3) + ":" + state.view.lon.toFixed(3);
+function sendStatus(code, sessionId, cursor, gen) {
+  var msg = {};
+  msg[keys.SessionId] = sessionId;
+  msg[keys.Status] = code;
+  if (cursor != null) {
+    msg[keys.Slot] = cursor;
+  }
+  if (gen != null) {
+    msg[keys.RequestId] = gen;
+  }
+  queueMessage(msg, {
+    high: true,
+    isLive: function () {
+      return sessionId === state.sessionId;
+    }
+  });
 }
 
-function pushSlot(cursor, bytes, frameTime, gen) {
-  enqueueSend(bytes, { cursor: cursor, frameTime: frameTime }, gen);
+function slotCacheKey(cand) {
+  return (
+    cand.source +
+    ":" +
+    cand.frame.time +
+    ":" +
+    state.view.lat.toFixed(3) +
+    ":" +
+    state.view.lon.toFixed(3)
+  );
 }
 
-function paintSlot(cursor, done) {
-  var picked = catalog.pickRadar(state.rvCatalog, state.libreCatalog, cursor);
-  var key = picked ? cacheKeyName(picked.frame) : null;
-  var radarBuf = null;
-  var radarErr = picked ? null : new Error("gap");
-  var fromCache = false;
-  var pending = 2;
-  function finish() {
-    pending--;
-    if (pending) {
+function fetchRadarCandidates(candidates, sessionId, done) {
+  var idx = 0;
+  var isLive = function () {
+    return sessionId === state.sessionId;
+  };
+  function tryNext() {
+    if (!isLive()) {
+      done(new Error("cancelled"));
       return;
     }
-    var gen = state.want && state.want.cursor === cursor ? state.inflight : 0;
-    if (!state.mapRgba || radarErr || (!fromCache && !radarBuf)) {
-      sendGap(cursor);
-      done();
+    if (idx >= candidates.length) {
+      done(new Error("gap"));
       return;
     }
-    if (fromCache) {
-      pushSlot(cursor, state.cache[key], picked.frame.time, gen);
-      done();
+    var cand = candidates[idx++];
+    var ckey = slotCacheKey(cand);
+    if (state.slotCache[ckey]) {
+      done(null, { cand: cand, encoded: state.slotCache[ckey] });
       return;
     }
-    try {
-      state.cache[key] = paint(radarBuf, picked.zoom);
-      pushSlot(cursor, state.cache[key], picked.frame.time, gen);
-    } catch (e) {
-      sendGap(cursor);
+    var url = catalog.tileUrl(
+      cand.cat,
+      cand.frame,
+      cand.zoom,
+      catalog.TILE_SIZE,
+      state.view.lat,
+      state.view.lon
+    );
+    xhrRetry(
+      url,
+      "arraybuffer",
+      function (err, buf) {
+        if (!isLive()) {
+          done(new Error("cancelled"));
+          return;
+        }
+        if (!err && buf) {
+          try {
+            var radar = png.readPng(bufOf(buf));
+            var encoded = png.radarToRainRle(
+              radar,
+              RADAR_PX,
+              RADAR_PX,
+              cand.zoom,
+              state.view.zoom,
+              RADAR_PX
+            );
+            state.slotCache[ckey] = encoded;
+            done(null, { cand: cand, encoded: encoded });
+            return;
+          } catch (e) {}
+        }
+        tryNext();
+      },
+      { retries: 2, isLive: isLive }
+    );
+  }
+  tryNext();
+}
+
+function deliverSlot(cursor, sessionId, high, done) {
+  if (sessionId !== state.sessionId || !state.locReady) {
+    if (done) done();
+    return;
+  }
+  var candidates = catalog.pickRadarCandidates(state.rvCatalog, state.libreCatalog, cursor);
+  var catalogsPending = !state.rvDone || !state.libreDone;
+  if (!candidates.length) {
+    // Wait for the other catalog if it is still in flight; only send gap once both settled.
+    if (!catalogsPending) {
+      var gapGen = state.want && state.want.cursor === cursor ? state.inflight : 0;
+      sendStatus(3, sessionId, cursor, gapGen);
     }
-    done();
-  }
-  ensureMap(finish);
-  if (!picked) {
-    finish();
+    if (done) done();
     return;
   }
-  if (state.cache[key]) {
-    fromCache = true;
-    finish();
+  if (!high && state.deliveredSlots[cursor]) {
+    if (done) done();
     return;
   }
-  fetchRadar(picked, function (err, buf) {
-    radarErr = err;
-    radarBuf = buf;
-    finish();
+  if (state.fetchingSlots[cursor]) {
+    if (done) done();
+    return;
+  }
+  state.fetchingSlots[cursor] = true;
+  fetchRadarCandidates(candidates, sessionId, function (err, res) {
+    delete state.fetchingSlots[cursor];
+    if (sessionId !== state.sessionId) {
+      if (done) done();
+      return;
+    }
+    var isWanted = state.want && state.want.cursor === cursor;
+    var gen = isWanted ? state.inflight : 0;
+    if (err || !res) {
+      if (!state.rvDone || !state.libreDone) {
+        if (done) done();
+        return;
+      }
+      sendStatus(3, sessionId, cursor, gen);
+      if (done) done();
+      return;
+    }
+    var meta = {
+      sessionId: sessionId,
+      cursor: cursor,
+      gen: gen,
+      frameTime: res.cand.frame.time,
+      rainPx: res.encoded.rainPx,
+      origin: activeOrigin()
+    };
+    queueBlob(res.encoded.rle, meta, {
+      high: high || isWanted,
+      isLive: function () {
+        return sessionId === state.sessionId;
+      },
+      done: function (ok) {
+        if (ok && sessionId === state.sessionId) {
+          state.deliveredSlots[cursor] = true;
+        }
+      }
+    });
+    if (done) done();
   });
 }
 
-function pumpWarm() {
-  if (state.warming) {
-    return;
+function pumpWarm(sessionId) {
+  while (
+    sessionId === state.sessionId &&
+    state.warmActive < MAX_PREFETCH_CONCURRENCY &&
+    state.warmQ.length > 0
+  ) {
+    var cursor = state.warmQ.shift();
+    if (state.deliveredSlots[cursor] || state.fetchingSlots[cursor]) {
+      continue;
+    }
+    state.warmActive++;
+    (function (slot) {
+      deliverSlot(slot, sessionId, false, function () {
+        state.warmActive--;
+        pumpWarm(sessionId);
+      });
+    })(cursor);
   }
-  var cursor = state.warmQ.shift();
-  if (cursor === undefined) {
-    return;
-  }
-  state.warming = true;
-  paintSlot(cursor, function () {
-    state.warming = false;
-    pumpWarm();
-  });
 }
 
-function prefetch(cursor) {
-  state.warmQ = catalog.warmSet(cursor);
-  pumpWarm();
+function scheduleWarm(cursor, sessionId) {
+  var order = catalog.warmOrder(cursor);
+  var next = [];
+  var i;
+  for (i = 0; i < order.length; i++) {
+    if (!state.deliveredSlots[order[i]] && !state.fetchingSlots[order[i]]) {
+      next.push(order[i]);
+    }
+  }
+  state.warmQ = next;
+  pumpWarm(sessionId);
 }
 
-function serve(cursor, gen) {
-  if (!state.catalog) {
-    return;
-  }
-  if (gen !== state.inflight) {
-    return;
-  }
-  paintSlot(cursor, function () {
-    prefetch(cursor);
-  });
+function hasAnyCatalog() {
+  return Boolean(state.rvCatalog || state.libreCatalog);
 }
 
-function bufOf(buf) {
-  if (buf instanceof Uint8Array) {
-    return buf;
+function maybeKickWork(sessionId) {
+  if (sessionId !== state.sessionId || !state.locReady) {
+    return;
   }
-  return new Uint8Array(buf);
+  sendMapIfNeeded(sessionId);
+  if (!hasAnyCatalog()) {
+    return;
+  }
+  var cursor = state.want ? state.want.cursor : catalog.NOW;
+  if (!state.deliveredSlots[cursor]) {
+    deliverSlot(cursor, sessionId, true, function () {
+      scheduleWarm(cursor, sessionId);
+    });
+  } else {
+    scheduleWarm(cursor, sessionId);
+  }
+}
+
+function loadCatalogs(sessionId) {
+  state.rvCatalog = null;
+  state.libreCatalog = null;
+  state.rvDone = false;
+  state.libreDone = false;
+  if (state.catalogRetryTimer) {
+    clearTimeout(state.catalogRetryTimer);
+    state.catalogRetryTimer = null;
+  }
+  var isLive = function () {
+    return sessionId === state.sessionId;
+  };
+  var announced = false;
+
+  function onCatalogProgress() {
+    if (!isLive()) {
+      return;
+    }
+    if (hasAnyCatalog()) {
+      state.catalogAt = Date.now();
+      if (!announced) {
+        announced = true;
+        sendHello(sessionId);
+      } else {
+        // Second catalog arrived: update origin/nowcast flag & fill missing slots only.
+        sendHello(sessionId);
+      }
+      maybeKickWork(sessionId);
+      return;
+    }
+    if (state.rvDone && state.libreDone) {
+      sendStatus(2, sessionId, state.want ? state.want.cursor : catalog.NOW, state.inflight);
+      // Automatic one-shot recovery retry if both APIs had a transient blip.
+      if (!state.catalogRetryTimer) {
+        state.catalogRetryTimer = setTimeout(function () {
+          state.catalogRetryTimer = null;
+          if (isLive() && !hasAnyCatalog()) {
+            loadCatalogs(sessionId);
+          }
+        }, 3500);
+      }
+    }
+  }
+
+  jsonGet(
+    RAINVIEWER,
+    function (err, json) {
+      if (!isLive()) {
+        return;
+      }
+      state.rvDone = true;
+      if (!err && json) {
+        try {
+          state.rvCatalog = catalog.parseCatalog(json, state.view.lat, state.view.lon);
+        } catch (e) {}
+      }
+      onCatalogProgress();
+    },
+    { retries: 2, isLive: isLive }
+  );
+
+  jsonGet(
+    LIBRE,
+    function (err, json) {
+      if (!isLive()) {
+        return;
+      }
+      state.libreDone = true;
+      if (!err && json) {
+        try {
+          state.libreCatalog = catalog.parseCatalog(json, state.view.lat, state.view.lon);
+        } catch (e) {}
+      }
+      onCatalogProgress();
+    },
+    { retries: 2, isLive: isLive }
+  );
 }
 
 function applySaved() {
-  var saved = location.fromStorage(typeof localStorage !== "undefined" ? localStorage : null);
+  var saved = location.fromStorage(getStorage());
   state.locMode = saved.mode;
   state.view.lat = saved.lat;
   state.view.lon = saved.lon;
+  if (state.locMode === "gps") {
+    var cached = loadCachedGps();
+    if (cached) {
+      state.view.lat = cached.lat;
+      state.view.lon = cached.lon;
+    }
+  }
 }
 
-function dropMap() {
-  state.mapRgba = null;
-  state.mapView = null;
-  state.mapWait = null;
-  state.cache = {};
-  state.catalog = null;
-  state.rvCatalog = null;
-  state.libreCatalog = null;
-  state.sendQ = [];
-  state.warmQ = [];
+function movedFar(lat1, lon1, lat2, lon2) {
+  return Math.abs(lat1 - lat2) > 0.01 || Math.abs(lon1 - lon2) > 0.015;
 }
 
-function locate(done) {
-  if (state.locMode === "fixed" || !navigator.geolocation) {
+function locate(sessionId, maxWaitMs, done) {
+  if (state.locMode === "fixed" || typeof navigator === "undefined" || !navigator.geolocation) {
     done();
     return;
   }
-  navigator.geolocation.getCurrentPosition(
-    function (pos) {
-      state.view.lat = pos.coords.latitude;
-      state.view.lon = pos.coords.longitude;
-      done();
-    },
-    function () {
-      done();
-    },
-    { timeout: 3000, maximumAge: 60000 }
-  );
-}
-
-function startRadar() {
-  loadCatalog(function (err, cat) {
-    if (err) {
-      var dict = {};
-      dict[keys.Status] = 2;
-      send(dict);
+  var settled = false;
+  var initialLat = state.view.lat;
+  var initialLon = state.view.lon;
+  function finish() {
+    if (settled) {
       return;
     }
-    state.catalog = cat;
-    var hello = {};
-    hello[keys.Status] = 0;
-    hello[keys.Origin] = (state.rvCatalog || cat).origin;
-    hello[keys.HasNowcast] = catalog.pickRadar(state.rvCatalog, state.libreCatalog, 8) ||
-      catalog.pickRadar(state.rvCatalog, state.libreCatalog, 5)
-      ? 1
-      : 0;
-    send(hello);
-    var cursor = state.want ? state.want.cursor : catalog.NOW;
-    var gen = state.want ? state.want.gen : 1;
-    state.inflight = gen;
-    state.want = { cursor: cursor, gen: gen };
-    serve(cursor, gen);
-  });
+    settled = true;
+    done();
+  }
+  var waitMs = maxWaitMs == null ? 1500 : maxWaitMs;
+  if (waitMs <= 0) {
+    finish();
+  }
+  var guard = waitMs > 0 ? setTimeout(finish, waitMs + 200) : null;
+  try {
+    navigator.geolocation.getCurrentPosition(
+      function (pos) {
+        if (guard) clearTimeout(guard);
+        if (sessionId !== state.sessionId) {
+          return;
+        }
+        var lat = pos.coords.latitude;
+        var lon = pos.coords.longitude;
+        if (isFinite(lat) && isFinite(lon)) {
+          saveCachedGps(lat, lon);
+          if (!settled) {
+            state.view.lat = lat;
+            state.view.lon = lon;
+            finish();
+          } else if (movedFar(initialLat, initialLon, lat, lon)) {
+            // Fresh GPS arrived after fast-start and moved >1km: smoothly recenter!
+            state.view.lat = lat;
+            state.view.lon = lon;
+            startSession(true, false);
+          }
+        } else {
+          finish();
+        }
+      },
+      function () {
+        if (guard) clearTimeout(guard);
+        finish();
+      },
+      { timeout: waitMs > 0 ? waitMs : 2500, maximumAge: 300000 }
+    );
+  } catch (e) {
+    if (guard) clearTimeout(guard);
+    finish();
+  }
 }
 
-function boot() {
-  applySaved();
-  locate(function () {
-    startRadar();
-  });
+function startSession(resetMap, runLocate, locateWaitMs) {
+  state.sessionId++;
+  var sid = state.sessionId;
+  state.slotCache = {};
+  state.deliveredSlots = {};
+  state.fetchingSlots = {};
+  state.warmQ = [];
+  state.warmActive = 0;
+  state.txLo = [];
+  if (resetMap) {
+    state.mapPng = null;
+    state.mapKey = null;
+    state.mapSentKey = null;
+    state.mapFetchingKey = null;
+  }
+  if (sid > 1) {
+    var rst = {};
+    rst[keys.SessionId] = sid;
+    rst[keys.Reset] = resetMap ? 2 : 1;
+    queueMessage(rst, {
+      high: true,
+      isLive: function () {
+        return sid === state.sessionId;
+      }
+    });
+  }
+  // Start catalog fetch IMMEDIATELY in parallel with GPS!
+  loadCatalogs(sid);
+  if (runLocate) {
+    state.locReady = false;
+    locate(sid, locateWaitMs, function () {
+      if (sid !== state.sessionId) {
+        return;
+      }
+      state.locReady = true;
+      maybeKickWork(sid);
+    });
+  } else {
+    state.locReady = true;
+    maybeKickWork(sid);
+  }
+}
+
+function sendReady() {
+  var ready = {};
+  ready[keys.JSReady] = 1;
+  ready[keys.SessionId] = state.sessionId || 1;
+  queueMessage(ready, { high: true });
 }
 
 Pebble.addEventListener("ready", function () {
-  var ready = {};
-  ready[keys.JSReady] = 1;
-  send(ready);
-  boot();
+  var hadCachedGps = Boolean(loadCachedGps());
+  applySaved();
+  state.sessionId = 1;
+  sendReady();
+  // Kick off catalogs + GPS + cached map in parallel immediately on ready.
+  state.slotCache = {};
+  state.deliveredSlots = {};
+  state.fetchingSlots = {};
+  state.warmQ = [];
+  state.warmActive = 0;
+  var sid = state.sessionId;
+  loadCatalogs(sid);
+  state.locReady = false;
+  // If we already have a recent cached GPS fix, wait at most 400ms for an OS update
+  // before immediately streaming the cached basemap & radar (recentering if GPS moves >1km).
+  locate(sid, hadCachedGps ? 400 : 1200, function () {
+    if (sid !== state.sessionId) {
+      return;
+    }
+    state.locReady = true;
+    maybeKickWork(sid);
+  });
 });
 
 Pebble.addEventListener("showConfiguration", function () {
@@ -553,30 +1142,67 @@ Pebble.addEventListener("webviewclosed", function (e) {
     return;
   }
   clay.getSettings(e.response, false);
-  location.resolve(
-    typeof localStorage !== "undefined" ? localStorage : null,
-    jsonGet,
-    function () {
-      dropMap();
-      boot();
-    }
-  );
+  location.resolve(getStorage(), jsonGet, function () {
+    applySaved();
+    startSession(true, true, 1200);
+  });
 });
+
+function getKey(payload, name) {
+  if (payload[name] !== undefined) {
+    return payload[name];
+  }
+  if (keys[name] !== undefined && payload[keys[name]] !== undefined) {
+    return payload[keys[name]];
+  }
+  return undefined;
+}
 
 Pebble.addEventListener("appmessage", function (e) {
   var payload = e.payload || {};
-  if (payload[keys.SlotWanted] === undefined && payload[keys.Slot] === undefined) {
+  var isRefresh = getKey(payload, "Refresh") === 1;
+  var cursor = getKey(payload, "SlotWanted");
+  if (cursor === undefined) {
+    cursor = getKey(payload, "Slot");
+  }
+  if (cursor === undefined && !isRefresh) {
     return;
   }
-  var cursor = payload[keys.SlotWanted];
   if (cursor === undefined) {
-    cursor = payload[keys.Slot];
+    cursor = state.want ? state.want.cursor : catalog.NOW;
   }
-  var gen = payload[keys.RequestId] || 1;
+  var reqId = getKey(payload, "RequestId");
+  var gen = reqId !== undefined ? reqId : state.inflight + 1;
   state.inflight = gen;
   state.want = { cursor: cursor, gen: gen };
-  if (!state.catalog) {
+
+  if (getKey(payload, "IsMap") === 1) {
+    state.mapSentKey = null;
+  }
+
+  if (isRefresh) {
+    // Immediate non-blocking refresh: start radar right away and check GPS in background.
+    startSession(false, state.locMode === "gps", 0);
     return;
   }
-  serve(cursor, gen);
+
+  // If catalog is stale (>10m) or previously failed, refresh automatically.
+  var stale =
+    (!hasAnyCatalog() && state.rvDone && state.libreDone) ||
+    (state.catalogAt && Date.now() - state.catalogAt > CATALOG_TTL_MS);
+  if (stale) {
+    startSession(false, false);
+    return;
+  }
+
+  // Always ensure basemap has been sent for this session, then deliver requested slot immediately.
+  if (state.locReady) {
+    sendMapIfNeeded(state.sessionId);
+    if (hasAnyCatalog()) {
+      delete state.deliveredSlots[cursor];
+      deliverSlot(cursor, state.sessionId, true, function () {
+        scheduleWarm(cursor, state.sessionId);
+      });
+    }
+  }
 });

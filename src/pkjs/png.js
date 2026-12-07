@@ -1,6 +1,6 @@
 var pako = require("pako");
 
-var PEBBLE_LEVELS = [0x00, 0x55, 0xAA, 0xFF];
+var PEBBLE_LEVELS = [0x00, 0x55, 0xaa, 0xff];
 var PALETTE = (function () {
   var out = [];
   var r, g, b;
@@ -14,32 +14,27 @@ var PALETTE = (function () {
   return out;
 })();
 
-function pebbleChannel(v) {
-  var best = PEBBLE_LEVELS[0];
-  var bestD = Math.abs(v - best);
-  var i;
-  for (i = 1; i < 4; i++) {
-    var d = Math.abs(v - PEBBLE_LEVELS[i]);
-    if (d < bestD) {
-      best = PEBBLE_LEVELS[i];
-      bestD = d;
+var CRC_TABLE = (function () {
+  var table = new Uint32Array(256);
+  var i, k, c;
+  for (i = 0; i < 256; i++) {
+    c = i;
+    for (k = 0; k < 8; k++) {
+      c = c & 1 ? (c >>> 1) ^ 0xedb88320 : c >>> 1;
     }
+    table[i] = c >>> 0;
   }
-  return best;
-}
+  return table;
+})();
 
 function palIndex(r, g, b, a) {
   if (a < 16) {
     return 0;
   }
-  var pr = pebbleChannel(r);
-  var pg = pebbleChannel(g);
-  var pb = pebbleChannel(b);
-  return (
-    (PEBBLE_LEVELS.indexOf(pr) << 4) |
-    (PEBBLE_LEVELS.indexOf(pg) << 2) |
-    PEBBLE_LEVELS.indexOf(pb)
-  );
+  var pr = (r * 3 + 127) >> 8;
+  var pg = (g * 3 + 127) >> 8;
+  var pb = (b * 3 + 127) >> 8;
+  return (pr << 4) | (pg << 2) | pb;
 }
 
 function u32(u8, o) {
@@ -55,21 +50,18 @@ function putU32(u8, o, v) {
 
 function crc32(u8) {
   var c = 0xffffffff;
-  var i, k;
+  var i;
   for (i = 0; i < u8.length; i++) {
-    c ^= u8[i];
-    for (k = 0; k < 8; k++) {
-      c = c & 1 ? (c >>> 1) ^ 0xedb88320 : c >>> 1;
-    }
+    c = CRC_TABLE[(c ^ u8[i]) & 0xff] ^ (c >>> 8);
   }
   return (c ^ 0xffffffff) >>> 0;
 }
 
 function paeth(a, b, c) {
   var p = a + b - c;
-  var pa = Math.abs(p - a);
-  var pb = Math.abs(p - b);
-  var pc = Math.abs(p - c);
+  var pa = p >= a ? p - a : a - p;
+  var pb = p >= b ? p - b : b - p;
+  var pc = p >= c ? p - c : c - p;
   if (pa <= pb && pa <= pc) {
     return a;
   }
@@ -79,8 +71,28 @@ function paeth(a, b, c) {
   return c;
 }
 
+function sampleBits(row, x, bit) {
+  if (bit === 8) {
+    return row[x];
+  }
+  if (bit === 4) {
+    return (row[x >> 1] >> ((1 - (x & 1)) * 4)) & 0x0f;
+  }
+  if (bit === 2) {
+    return (row[x >> 2] >> ((3 - (x & 3)) * 2)) & 0x03;
+  }
+  return (row[x >> 3] >> (7 - (x & 7))) & 0x01;
+}
+
 function readPng(bytes) {
-  if (bytes[0] !== 0x89 || bytes[1] !== 0x50) {
+  bytes = bytesOf(bytes);
+  if (
+    bytes.length < 24 ||
+    bytes[0] !== 0x89 ||
+    bytes[1] !== 0x50 ||
+    bytes[2] !== 0x4e ||
+    bytes[3] !== 0x47
+  ) {
     throw new Error("png");
   }
   var off = 8;
@@ -90,54 +102,96 @@ function readPng(bytes) {
   var color = 0;
   var idatParts = [];
   var plte = null;
+  var trns = null;
   while (off + 12 <= bytes.length) {
     var ln = u32(bytes, off);
-    var typ = String.fromCharCode(bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]);
-    var chunk = bytes.subarray(off + 8, off + 8 + ln);
+    if (off + 12 + ln > bytes.length) {
+      throw new Error("png trunc");
+    }
+    var typ = String.fromCharCode(
+      bytes[off + 4],
+      bytes[off + 5],
+      bytes[off + 6],
+      bytes[off + 7]
+    );
+    var chunkData = bytes.subarray(off + 8, off + 8 + ln);
     if (typ === "IHDR") {
-      width = u32(chunk, 0);
-      height = u32(chunk, 4);
-      bit = chunk[8];
-      color = chunk[9];
-      if (bit !== 8 || chunk[10] !== 0 || chunk[11] !== 0 || chunk[12] !== 0) {
+      width = u32(chunkData, 0);
+      height = u32(chunkData, 4);
+      bit = chunkData[8];
+      color = chunkData[9];
+      var validBit =
+        color === 3 || color === 0
+          ? bit === 1 || bit === 2 || bit === 4 || bit === 8
+          : bit === 8;
+      var validColor =
+        color === 0 || color === 2 || color === 3 || color === 4 || color === 6;
+      if (
+        !width ||
+        !height ||
+        !validBit ||
+        !validColor ||
+        chunkData[10] !== 0 ||
+        chunkData[11] !== 0 ||
+        chunkData[12] !== 0
+      ) {
         throw new Error("png ihdr");
       }
     } else if (typ === "PLTE") {
-      plte = chunk;
+      plte = chunkData;
+    } else if (typ === "tRNS") {
+      trns = chunkData;
     } else if (typ === "IDAT") {
-      idatParts.push(chunk);
+      idatParts.push(chunkData);
     } else if (typ === "IEND") {
       break;
     }
     off += 12 + ln;
   }
-  var idatLen = 0;
-  var i;
-  for (i = 0; i < idatParts.length; i++) {
-    idatLen += idatParts[i].length;
+  if (!width || !height || !idatParts.length) {
+    throw new Error("png empty");
   }
-  var idat = new Uint8Array(idatLen);
-  var pos = 0;
-  for (i = 0; i < idatParts.length; i++) {
-    idat.set(idatParts[i], pos);
-    pos += idatParts[i].length;
+  if (color === 3 && !plte) {
+    throw new Error("png plte");
+  }
+  var idat;
+  if (idatParts.length === 1) {
+    idat = idatParts[0];
+  } else {
+    var idatLen = 0;
+    var i;
+    for (i = 0; i < idatParts.length; i++) {
+      idatLen += idatParts[i].length;
+    }
+    idat = new Uint8Array(idatLen);
+    var pos = 0;
+    for (i = 0; i < idatParts.length; i++) {
+      idat.set(idatParts[i], pos);
+      pos += idatParts[i].length;
+    }
   }
   var raw = pako.inflate(idat);
-  var bpp = color === 6 ? 4 : color === 2 ? 3 : 1;
-  var stride = width * bpp;
+  var channels = color === 6 ? 4 : color === 2 ? 3 : color === 4 ? 2 : 1;
+  var bitsPerPixel = channels * bit;
+  var bpp = Math.max(1, bitsPerPixel >> 3);
+  var stride = (width * bitsPerPixel + 7) >> 3;
   var rgba = new Uint8Array(width * height * 4);
   var prev = new Uint8Array(stride);
+  var row = new Uint8Array(stride);
+  var trnsGray = color === 0 && trns && trns.length >= 2 ? ((trns[0] << 8) | trns[1]) : -1;
+  var trnsR = color === 2 && trns && trns.length >= 6 ? trns[1] : -1;
+  var trnsG = color === 2 && trns && trns.length >= 6 ? trns[3] : -1;
+  var trnsB = color === 2 && trns && trns.length >= 6 ? trns[5] : -1;
+  var grayScale = bit === 8 ? 1 : bit === 4 ? 17 : bit === 2 ? 85 : 255;
   var ri = 0;
   var y;
   for (y = 0; y < height; y++) {
     var filt = raw[ri];
-    var scan = raw.subarray(ri + 1, ri + 1 + stride);
-    var row = new Uint8Array(stride);
-    row.set(scan);
+    row.set(raw.subarray(ri + 1, ri + 1 + stride));
     var x;
     if (filt === 1) {
-      for (x = 0; x < stride; x++) {
-        row[x] = (row[x] + (x >= bpp ? row[x - bpp] : 0)) & 255;
+      for (x = bpp; x < stride; x++) {
+        row[x] = (row[x] + row[x - bpp]) & 255;
       }
     } else if (filt === 2) {
       for (x = 0; x < stride; x++) {
@@ -149,31 +203,63 @@ function readPng(bytes) {
       }
     } else if (filt === 4) {
       for (x = 0; x < stride; x++) {
-        row[x] = (row[x] + paeth(x >= bpp ? row[x - bpp] : 0, prev[x], x >= bpp ? prev[x - bpp] : 0)) & 255;
+        row[x] =
+          (row[x] +
+            paeth(x >= bpp ? row[x - bpp] : 0, prev[x], x >= bpp ? prev[x - bpp] : 0)) &
+          255;
       }
     } else if (filt !== 0) {
       throw new Error("png filter");
     }
+    var tmp = prev;
     prev = row;
+    row = tmp;
     ri += 1 + stride;
-    for (x = 0; x < width; x++) {
-      var o = (y * width + x) * 4;
-      if (color === 6) {
-        rgba[o] = row[x * 4];
-        rgba[o + 1] = row[x * 4 + 1];
-        rgba[o + 2] = row[x * 4 + 2];
-        rgba[o + 3] = row[x * 4 + 3];
-      } else if (color === 2) {
-        rgba[o] = row[x * 3];
-        rgba[o + 1] = row[x * 3 + 1];
-        rgba[o + 2] = row[x * 3 + 2];
-        rgba[o + 3] = 255;
-      } else {
-        var pal = row[x] * 3;
-        rgba[o] = plte[pal];
-        rgba[o + 1] = plte[pal + 1];
-        rgba[o + 2] = plte[pal + 2];
-        rgba[o + 3] = 255;
+    var rowOut = y * width * 4;
+    if (color === 6) {
+      rgba.set(prev, rowOut);
+    } else if (color === 2) {
+      for (x = 0; x < width; x++) {
+        var o2 = rowOut + x * 4;
+        var r2 = prev[x * 3];
+        var g2 = prev[x * 3 + 1];
+        var b2 = prev[x * 3 + 2];
+        rgba[o2] = r2;
+        rgba[o2 + 1] = g2;
+        rgba[o2 + 2] = b2;
+        rgba[o2 + 3] = r2 === trnsR && g2 === trnsG && b2 === trnsB ? 0 : 255;
+      }
+    } else if (color === 3) {
+      var plteCount = (plte.length / 3) | 0;
+      for (x = 0; x < width; x++) {
+        var idx = sampleBits(prev, x, bit);
+        var o3 = rowOut + x * 4;
+        if (idx < plteCount) {
+          var pal = idx * 3;
+          rgba[o3] = plte[pal];
+          rgba[o3 + 1] = plte[pal + 1];
+          rgba[o3 + 2] = plte[pal + 2];
+        }
+        rgba[o3 + 3] = trns && idx < trns.length ? trns[idx] : 255;
+      }
+    } else if (color === 4) {
+      for (x = 0; x < width; x++) {
+        var o4 = rowOut + x * 4;
+        var gv = prev[x * 2];
+        rgba[o4] = gv;
+        rgba[o4 + 1] = gv;
+        rgba[o4 + 2] = gv;
+        rgba[o4 + 3] = prev[x * 2 + 1];
+      }
+    } else {
+      for (x = 0; x < width; x++) {
+        var sample = sampleBits(prev, x, bit);
+        var g0 = sample * grayScale;
+        var o0 = rowOut + x * 4;
+        rgba[o0] = g0;
+        rgba[o0 + 1] = g0;
+        rgba[o0 + 2] = g0;
+        rgba[o0 + 3] = sample === trnsGray ? 0 : 255;
       }
     }
   }
@@ -209,19 +295,45 @@ function toIndexed(rgba, w, h) {
 }
 
 function chunk(typ, data) {
-  var t = [];
-  var i;
-  for (i = 0; i < 4; i++) {
-    t.push(typ.charCodeAt(i));
-  }
   var body = new Uint8Array(4 + data.length);
-  body.set(t, 0);
+  body[0] = typ.charCodeAt(0);
+  body[1] = typ.charCodeAt(1);
+  body[2] = typ.charCodeAt(2);
+  body[3] = typ.charCodeAt(3);
   body.set(data, 4);
   var crc = crc32(body);
   var out = new Uint8Array(12 + data.length);
   putU32(out, 0, data.length);
   out.set(body, 4);
   putU32(out, 8 + data.length, crc);
+  return out;
+}
+
+function packPng(ihdr, pal, idat, transparent) {
+  var sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+  var cIHDR = chunk("IHDR", ihdr);
+  var cPLTE = chunk("PLTE", pal);
+  var cTRNS = transparent ? chunk("tRNS", new Uint8Array([0])) : null;
+  var cIDAT = chunk("IDAT", idat);
+  var cIEND = chunk("IEND", new Uint8Array(0));
+  var extra = cTRNS ? cTRNS.length : 0;
+  var out = new Uint8Array(
+    sig.length + cIHDR.length + cPLTE.length + extra + cIDAT.length + cIEND.length
+  );
+  var p = 0;
+  out.set(sig, p);
+  p += sig.length;
+  out.set(cIHDR, p);
+  p += cIHDR.length;
+  out.set(cPLTE, p);
+  p += cPLTE.length;
+  if (cTRNS) {
+    out.set(cTRNS, p);
+    p += cTRNS.length;
+  }
+  out.set(cIDAT, p);
+  p += cIDAT.length;
+  out.set(cIEND, p);
   return out;
 }
 
@@ -238,30 +350,97 @@ function writeIndexed(indices, w, h, transparent) {
   ihdr[8] = 8;
   ihdr[9] = 3;
   var pal = new Uint8Array(PALETTE);
-  var idat = pako.deflate(raw, { level: 9 });
-  var sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
-  var cIHDR = chunk("IHDR", ihdr);
-  var cPLTE = chunk("PLTE", pal);
-  var cTRNS = transparent ? chunk("tRNS", new Uint8Array([0])) : null;
-  var cIDAT = chunk("IDAT", idat);
-  var cIEND = chunk("IEND", new Uint8Array(0));
-  var extra = cTRNS ? cTRNS.length : 0;
-  var out = new Uint8Array(sig.length + cIHDR.length + cPLTE.length + extra + cIDAT.length + cIEND.length);
-  var p = 0;
-  out.set(sig, p);
-  p += sig.length;
-  out.set(cIHDR, p);
-  p += cIHDR.length;
-  out.set(cPLTE, p);
-  p += cPLTE.length;
-  if (cTRNS) {
-    out.set(cTRNS, p);
-    p += cTRNS.length;
+  var idat = pako.deflate(raw, { level: 6 });
+  return packPng(ihdr, pal, idat, transparent);
+}
+
+// 4-bit 16-color indexed PNG for the washed basemap:
+// - Uses 20 KB RAM on Pebble Emery (GBitmapFormat4BitPalette) instead of 40 KB
+// - Deflates in ~4 ms and transfers in 2 chunks once per location
+function mapToPebble4BitPng(mapRgba, mapSize, nw, nh) {
+  nw = nw || 200;
+  nh = nh || 200;
+  var scaled =
+    mapSize === nw && mapSize === nh
+      ? mapRgba
+      : scaleNearest(mapRgba, mapSize, mapSize, nw, nh);
+  var n = nw * nh;
+  var idx64 = new Uint8Array(n);
+  var hist = new Int32Array(64);
+  var i;
+  for (i = 0; i < n; i++) {
+    var o = i * 4;
+    var c = palIndex(scaled[o], scaled[o + 1], scaled[o + 2], 255);
+    idx64[i] = c;
+    hist[c]++;
   }
-  out.set(cIDAT, p);
-  p += cIDAT.length;
-  out.set(cIEND, p);
-  return out;
+  var used = [];
+  for (i = 0; i < 64; i++) {
+    if (hist[i] > 0) {
+      used.push([i, hist[i]]);
+    }
+  }
+  used.sort(function (a, b) {
+    return b[1] - a[1];
+  });
+  var count = Math.min(16, used.length);
+  if (count === 0) {
+    used.push([63, 1]);
+    count = 1;
+  }
+  var pal16 = new Uint8Array(count);
+  var plte = new Uint8Array(count * 3);
+  for (i = 0; i < count; i++) {
+    var col = used[i][0];
+    pal16[i] = col;
+    plte[i * 3] = PEBBLE_LEVELS[(col >> 4) & 3];
+    plte[i * 3 + 1] = PEBBLE_LEVELS[(col >> 2) & 3];
+    plte[i * 3 + 2] = PEBBLE_LEVELS[col & 3];
+  }
+  var remap = new Uint8Array(64);
+  var j;
+  for (i = 0; i < 64; i++) {
+    if (hist[i] === 0) {
+      continue;
+    }
+    var r = PEBBLE_LEVELS[(i >> 4) & 3];
+    var g = PEBBLE_LEVELS[(i >> 2) & 3];
+    var b = PEBBLE_LEVELS[i & 3];
+    var best = 0;
+    var bestD = 1e9;
+    for (j = 0; j < count; j++) {
+      var pc = pal16[j];
+      var dr = r - PEBBLE_LEVELS[(pc >> 4) & 3];
+      var dg = g - PEBBLE_LEVELS[(pc >> 2) & 3];
+      var db = b - PEBBLE_LEVELS[pc & 3];
+      var d = dr * dr + dg * dg + db * db;
+      if (d < bestD) {
+        bestD = d;
+        best = j;
+      }
+    }
+    remap[i] = best;
+  }
+  var rowBytes = (nw + 1) >> 1;
+  var raw = new Uint8Array(nh * (1 + rowBytes));
+  var y, x;
+  for (y = 0; y < nh; y++) {
+    var ro = y * (1 + rowBytes);
+    raw[ro] = 0;
+    var base = y * nw;
+    for (x = 0; x < nw; x += 2) {
+      var hi = remap[idx64[base + x]];
+      var lo = x + 1 < nw ? remap[idx64[base + x + 1]] : 0;
+      raw[ro + 1 + (x >> 1)] = (hi << 4) | lo;
+    }
+  }
+  var ihdr = new Uint8Array(13);
+  putU32(ihdr, 0, nw);
+  putU32(ihdr, 4, nh);
+  ihdr[8] = 4;
+  ihdr[9] = 3;
+  var idat = pako.deflate(raw, { level: 6 });
+  return packPng(ihdr, plte, idat, false);
 }
 
 function toPebblePng(srcBytes, nw, nh) {
@@ -439,40 +618,185 @@ function styleMap(rgba) {
   return rgba;
 }
 
-function rainColor(r, g, b, a) {
+function rainLevel(r, g, b, a) {
   if (a < 48 || r + g + b < 24) {
-    return null;
+    return 0;
   }
   var best = 0;
   var bestD = 1e9;
   var i;
   for (i = 0; i < BLUE_KEYS.length; i++) {
     var k = BLUE_KEYS[i];
-    var d = (r - k[0]) * (r - k[0]) + (g - k[1]) * (g - k[1]) + (b - k[2]) * (b - k[2]);
+    var dr = r - k[0];
+    var dg = g - k[1];
+    var db = b - k[2];
+    var d = dr * dr + dg * dg + db * db;
     if (d < bestD) {
       bestD = d;
       best = k[3];
     }
   }
   if (best < 15 || bestD > 6400) {
-    return null;
+    return 0;
   }
   if (best < 20) {
-    return RAIN[0];
+    return 1;
   }
   if (best < 30) {
-    return RAIN[1];
+    return 2;
   }
   if (best < 35) {
-    return RAIN[2];
+    return 3;
   }
   if (best < 40) {
-    return RAIN[3];
+    return 4;
   }
   if (best < 50) {
-    return RAIN[4];
+    return 5;
   }
-  return RAIN[5];
+  return 6;
+}
+
+function rainColor(r, g, b, a) {
+  var lvl = rainLevel(r, g, b, a);
+  return lvl ? RAIN[lvl - 1] : null;
+}
+
+// Encode a 200x200 rain level grid (values 0..6) into compact RLE bytes:
+//   0x00..0x3F: skip (b + 1) dry pixels (1..64)
+//   0x40..0x7F: skip ((b - 0x40) + 1) * 64 dry pixels (64..4096)
+//   0x80..0xDF: rain level = ((b - 0x80) >> 4) + 1 (1..6), run = (b & 0x0F) + 1 (1..16)
+//   0xE0..0xE5: rain level = (b - 0xE0) + 1 (1..6), next byte = run (1..255)
+// Trailing dry pixels are omitted so dry frames encode to 0 bytes.
+function encodeRainRle(grid) {
+  var out = [];
+  var n = grid.length;
+  var i = 0;
+  while (i < n) {
+    var v = grid[i];
+    var j = i + 1;
+    while (j < n && grid[j] === v) {
+      j++;
+    }
+    var run = j - i;
+    if (v === 0) {
+      if (j === n) {
+        break;
+      }
+      while (run >= 64) {
+        var blocks = run >> 6;
+        if (blocks > 64) {
+          blocks = 64;
+        }
+        out.push(0x40 | (blocks - 1));
+        run -= blocks * 64;
+      }
+      if (run > 0) {
+        out.push(run - 1);
+      }
+    } else {
+      while (run > 16) {
+        var take = run > 255 ? 255 : run;
+        out.push(0xe0 + (v - 1), take);
+        run -= take;
+      }
+      if (run > 0) {
+        out.push(0x80 | ((v - 1) << 4) | (run - 1));
+      }
+    }
+    i = j;
+  }
+  return new Uint8Array(out);
+}
+
+function decodeRainRle(rle, pixels) {
+  var grid = new Uint8Array(pixels);
+  var pos = 0;
+  var i = 0;
+  while (i < rle.length && pos < pixels) {
+    var b = rle[i++];
+    if (b < 0x40) {
+      pos += b + 1;
+    } else if (b < 0x80) {
+      pos += ((b - 0x40) + 1) * 64;
+    } else if (b < 0xe0) {
+      var lvl = ((b - 0x80) >> 4) + 1;
+      var run = (b & 0x0f) + 1;
+      var end = pos + run;
+      if (end > pixels) {
+        end = pixels;
+      }
+      while (pos < end) {
+        grid[pos++] = lvl;
+      }
+    } else if (b <= 0xe5 && i < rle.length) {
+      var lvl2 = b - 0xe0 + 1;
+      var run2 = rle[i++];
+      var end2 = pos + run2;
+      if (end2 > pixels) {
+        end2 = pixels;
+      }
+      while (pos < end2) {
+        grid[pos++] = lvl2;
+      }
+    }
+  }
+  return grid;
+}
+
+// Single-pass crop (for lower-zoom radar tiles like RainViewer z7 inside z9 view)
+// + nearest resample to nw x nh + rain classification + RLE encoding.
+function radarToRainRle(radar, nw, nh, tileZoom, viewZoom, mapPx) {
+  nw = nw || 200;
+  nh = nh || 200;
+  viewZoom = viewZoom == null ? 9 : viewZoom;
+  tileZoom = tileZoom == null ? viewZoom : tileZoom;
+  // mapPx is the zoom-viewZoom viewport span in pixels (200 for 200x200 map at z9).
+  // A radar tile at tileZoom covers 256 * 2^(viewZoom - tileZoom) pixels at viewZoom,
+  // centered on the same lat/lon.
+  var spanAtView = mapPx || nw;
+  var zoomSteps = viewZoom - tileZoom;
+  var scale = zoomSteps > 0 ? 1 << zoomSteps : 1;
+  var srcSpan = (spanAtView / scale) * (radar.width / 256);
+  if (srcSpan > radar.width) {
+    srcSpan = radar.width;
+  }
+  var srcOriginX = (radar.width - srcSpan) / 2;
+  var srcOriginY = (radar.height - srcSpan) / 2;
+  var rgba = radar.rgba;
+  var rw = radar.width;
+  var rh = radar.height;
+  var grid = new Uint8Array(nw * nh);
+  var rainPx = 0;
+  var y, x;
+  for (y = 0; y < nh; y++) {
+    var sy = Math.floor(srcOriginY + ((y + 0.5) * srcSpan) / nh);
+    if (sy < 0) {
+      sy = 0;
+    } else if (sy >= rh) {
+      sy = rh - 1;
+    }
+    var rowOff = sy * rw;
+    var dstOff = y * nw;
+    for (x = 0; x < nw; x++) {
+      var sx = Math.floor(srcOriginX + ((x + 0.5) * srcSpan) / nw);
+      if (sx < 0) {
+        sx = 0;
+      } else if (sx >= rw) {
+        sx = rw - 1;
+      }
+      var o = (rowOff + sx) * 4;
+      var lvl = rainLevel(rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]);
+      if (lvl) {
+        grid[dstOff + x] = lvl;
+        rainPx++;
+      }
+    }
+  }
+  return {
+    rle: rainPx ? encodeRainRle(grid) : new Uint8Array(0),
+    rainPx: rainPx
+  };
 }
 
 function washRadar(rgba) {
@@ -547,7 +871,13 @@ function compose(mapRgba, mapSize, radar, nw, nh) {
   if (radar.width !== mapSize || radar.height !== mapSize) {
     radarRgba = scaleNearest(radar.rgba, radar.width, radar.height, mapSize, mapSize);
   }
-  return rgbaToPebblePng(overlay(mapRgba, radarRgba, mapSize * mapSize), mapSize, mapSize, nw, nh);
+  return rgbaToPebblePng(
+    overlay(mapRgba, radarRgba, mapSize * mapSize),
+    mapSize,
+    mapSize,
+    nw,
+    nh
+  );
 }
 
 function fitRadarToViewZoom(radar, viewZoom, tileZoom) {
@@ -597,7 +927,11 @@ module.exports = {
   solidRgba: solidRgba,
   assembleMap: assembleMap,
   overlay: overlay,
+  rainLevel: rainLevel,
   rainColor: rainColor,
+  encodeRainRle: encodeRainRle,
+  decodeRainRle: decodeRainRle,
+  radarToRainRle: radarToRainRle,
   scaleNearest: scaleNearest,
   compose: compose,
   composeFrame: composeFrame,
@@ -605,6 +939,7 @@ module.exports = {
   washRadar: washRadar,
   rainOnlyPng: rainOnlyPng,
   mapToPebblePng: mapToPebblePng,
+  mapToPebble4BitPng: mapToPebble4BitPng,
   rgbaToPebblePng: rgbaToPebblePng,
   blitTile: blitTile
 };
