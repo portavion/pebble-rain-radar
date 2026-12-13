@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "splash.h"
+
 #define SLOT_COUNT 9
 #define NOW_INDEX 4
 #define RADAR_PX 200
@@ -149,6 +151,13 @@ static void maybe_relax_comm(void) {
   }
 }
 
+static void maybe_finish_splash(void) {
+  SlotState st = s_slots[s_cursor].state;
+  if (s_map_bitmap && (st == SLOT_READY || st == SLOT_GAP)) {
+    splash_notify_ready();
+  }
+}
+
 static void free_recv(void) {
   if (s_recv.buf) {
     free(s_recv.buf);
@@ -256,6 +265,7 @@ static void watchdog_cb(void *context) {
       start_watchdog(2500);
     } else {
       s_global_err = ERR_TIMEOUT;
+      splash_dismiss_now();
       mark_ui_dirty();
     }
     return;
@@ -274,6 +284,7 @@ static void watchdog_cb(void *context) {
         s_slots[s_cursor].state = SLOT_EMPTY;
       }
       s_global_err = ERR_TIMEOUT;
+      splash_dismiss_now();
       mark_ui_dirty();
     }
   }
@@ -429,6 +440,7 @@ static void apply_completed_map(void) {
   }
   s_map_bitmap = bmp;
   bitmap_layer_set_bitmap(s_map_layer, s_map_bitmap);
+  maybe_finish_splash();
   maybe_relax_comm();
   mark_ui_dirty();
 }
@@ -464,6 +476,7 @@ static void apply_completed_slot(int slot, time_t ft, uint32_t rain_px) {
     s_global_err = ERR_NONE;
     cancel_timer(&s_watchdog_timer);
   }
+  maybe_finish_splash();
   maybe_relax_comm();
   mark_ui_dirty();
 }
@@ -532,11 +545,13 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
       s_refreshing = false;
       s_global_err = ERR_NO_GPS;
       cancel_timer(&s_watchdog_timer);
+      splash_dismiss_now();
       mark_ui_dirty();
     } else if (code == 2) {
       s_refreshing = false;
       s_global_err = ERR_NO_RADAR;
       cancel_timer(&s_watchdog_timer);
+      splash_dismiss_now();
       mark_ui_dirty();
     } else if (code == 3) {
       if (slot >= 0 && slot < SLOT_COUNT && s_slots[slot].state != SLOT_READY) {
@@ -545,6 +560,7 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
           s_refreshing = false;
           cancel_timer(&s_watchdog_timer);
         }
+        maybe_finish_splash();
         maybe_relax_comm();
         mark_ui_dirty();
       }
@@ -656,6 +672,7 @@ static void bt_handler(bool connected) {
   if (!connected) {
     cancel_timer(&s_outbox_timer);
     cancel_timer(&s_watchdog_timer);
+    splash_dismiss_now();
     mark_ui_dirty();
     return;
   }
@@ -1004,6 +1021,7 @@ static void window_load(Window *window) {
 
   if (s_bt_connected) {
     s_slots[s_cursor].state = SLOT_LOADING;
+    splash_init(root);
     start_watchdog(900);
   }
 }
@@ -1014,6 +1032,7 @@ static void window_unload(Window *window) {
   cancel_timer(&s_outbox_timer);
   cancel_timer(&s_watchdog_timer);
   set_fast_comm(false);
+  splash_deinit();
   drop_map();
   free_recv();
   clear_all_slots();
